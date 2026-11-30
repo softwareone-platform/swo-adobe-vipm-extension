@@ -1,6 +1,8 @@
+import itertools
 import json
 import logging
 import pathlib
+from typing import Any
 
 from django.conf import settings
 from mpt_extension_sdk.core.utils import setup_client, setup_operations_client
@@ -87,13 +89,13 @@ def get_adobe_subscriptions_by_deployment(adobe_client, authorization_id, agreem
     ]
 
 
-def get_region_from_country(country):
+def get_region_from_country(country: str) -> str | None:
     """Get the region from the country."""
     with pathlib.Path("adobe_vipm/region_country_mapping.json").open(encoding="utf-8") as file:
         data = json.load(file)
     for item in data:
         if country in item["countries"]:
-            return item["region"].lower()
+            return str(item["region"]).lower()
     return None
 
 
@@ -161,6 +163,25 @@ def get_authorization(mpt_client, agreement_deployment):
     return authorizations[0]["id"]
 
 
+def _has_region_currency_segment(vendor_id: str | None, region: str, currency: str) -> bool:
+    """Check that the vendor ID has the region and currency as consecutive dash-separated parts."""
+    parts = (vendor_id or "").lower().split("-")
+    return (region, currency) in itertools.pairwise(parts)
+
+
+def _get_local_price_lists(
+    price_lists: list[dict[str, Any]], region: str, currency: str
+) -> list[dict[str, Any]]:
+    """Return the price lists whose vendor ID has the region and currency segment."""
+    return [
+        price_list
+        for price_list in price_lists
+        if _has_region_currency_segment(
+            (price_list.get("externalIds") or {}).get("vendor"), region, currency
+        )
+    ]
+
+
 def get_price_list_id(mpt_client, agreement_deployment):
     """
     Retrieve price list ID for the agreement deployment.
@@ -172,10 +193,24 @@ def get_price_list_id(mpt_client, agreement_deployment):
     Returns:
         str: The price list ID if found, None otherwise.
     """
-    region = get_region_from_country(agreement_deployment.deployment_country)
-
     if agreement_deployment.price_list_id:
         return agreement_deployment.price_list_id
+
+    country = agreement_deployment.deployment_country
+    region = get_region_from_country(country)
+    if region is None:
+        logger.error(
+            "Country %s of agreement deployment %s is not mapped to a region",
+            country,
+            agreement_deployment.deployment_id,
+        )
+        agreement_deployment.status = STATUS_GC_ERROR
+        agreement_deployment.error_description = (
+            f"The country '{country}' is not mapped to a region. "
+            "Please update the price list column with the selected value"
+        )
+        agreement_deployment.save()
+        return None
 
     try:
         price_lists = get_gc_price_list_by_currency(
@@ -190,14 +225,8 @@ def get_price_list_id(mpt_client, agreement_deployment):
         agreement_deployment.save()
         return None
 
-    local_price_lists = list(
-        filter(
-            lambda price_list: (
-                f"{region}-{agreement_deployment.deployment_currency.lower()}"
-                in price_list.get("externalIds", {}).get("vendor", "")
-            ),
-            price_lists,
-        )
+    local_price_lists = _get_local_price_lists(
+        price_lists, region, agreement_deployment.deployment_currency.lower()
     )
 
     if not local_price_lists:
@@ -221,7 +250,7 @@ def get_price_list_id(mpt_client, agreement_deployment):
             "More than one price list found for agreement deployment %s",
             agreement_deployment.deployment_id,
         )
-        price_list_ids = [price_list["id"] for price_list in price_lists]
+        price_list_ids = [price_list["id"] for price_list in local_price_lists]
         agreement_deployment.status = STATUS_GC_ERROR
         agreement_deployment.error_description = (
             f"There is more than one price list available for currency "
