@@ -1,4 +1,6 @@
 import datetime as dt
+import json
+import pathlib
 
 import pytest
 
@@ -13,6 +15,8 @@ from adobe_vipm.flows.global_customer import (
     get_price_list_id,
     get_region_from_country,
 )
+
+MAPPING_PATH = pathlib.Path("adobe_vipm/region_country_mapping.json")
 
 
 @pytest.fixture
@@ -1319,9 +1323,26 @@ def test_create_gc_agreement_asset(
 @pytest.mark.parametrize(
     ("country", "expected_region"),
     [
+        ("KR", "kr"),
+        ("IN", "in"),
+        ("TR", "tr"),
+        ("BR", "br"),
+    ],
+)
+def test_get_region_from_country_own_country_region(country, expected_region):
+    assert get_region_from_country(country) == expected_region  # act
+
+
+@pytest.mark.parametrize(
+    ("country", "expected_region"),
+    [
         ("JP", "jp"),
         ("US", "na"),
-        ("IN", "ap"),
+        ("DE", "we"),
+        ("AU", "pa"),
+        ("SG", "ap"),
+        ("ZA", "ee"),
+        ("AR", "la"),
     ],
 )
 def test_get_region_from_country(country, expected_region):
@@ -1431,3 +1452,37 @@ def test_get_price_list_id_reports_unmapped_country(
         ),
         False,
     )
+
+
+def test_region_country_mapping_lists_each_country_once():
+    mapping = json.loads(MAPPING_PATH.read_text(encoding="utf-8"))
+    countries = [country for entry in mapping for country in entry["countries"]]
+
+    result = len(countries)
+
+    assert result == len(set(countries))
+
+
+def test_get_price_list_id_stores_country_price_list(
+    mocker, gc_agreement_deployment, mock_get_gc_price_list_by_currency
+):
+    gc_agreement_deployment.deployment_country = "IN"
+    gc_agreement_deployment.price_list_id = None
+    mock_get_gc_price_list_by_currency.return_value = [
+        {"id": "PRC-AP", "externalIds": {"vendor": "prc-adobe-com-t1-ap-usd-01"}},
+        {"id": "PRC-IN", "externalIds": {"vendor": "prc-adobe-com-t1-in-usd-01"}},
+    ]
+
+    result = get_price_list_id(mocker.sentinel.mpt_client, gc_agreement_deployment)
+
+    assert (result, gc_agreement_deployment.price_list_id) == ("PRC-IN", "PRC-IN")
+
+
+def test_get_price_list_id_reuses_stored_price_list(
+    mocker, gc_agreement_deployment, mock_get_gc_price_list_by_currency
+):
+    gc_agreement_deployment.deployment_country = "IN"
+
+    result = get_price_list_id(mocker.sentinel.mpt_client, gc_agreement_deployment)
+
+    assert (result, mock_get_gc_price_list_by_currency.call_count) == ("PRC-123-123-123", 0)
