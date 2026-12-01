@@ -1,4 +1,6 @@
 import datetime as dt
+import json
+import pathlib
 
 import pytest
 
@@ -10,8 +12,11 @@ from adobe_vipm.flows.errors import AirTableAPIError, MPTAPIError
 from adobe_vipm.flows.global_customer import (
     check_gc_agreement_deployments,
     create_gc_agreement_asset,
+    get_price_list_id,
     get_region_from_country,
 )
+
+MAPPING_PATH = pathlib.Path("adobe_vipm/region_country_mapping.json")
 
 
 @pytest.fixture
@@ -1318,9 +1323,26 @@ def test_create_gc_agreement_asset(
 @pytest.mark.parametrize(
     ("country", "expected_region"),
     [
+        ("KR", "kr"),
+        ("IN", "in"),
+        ("TR", "tr"),
+        ("BR", "br"),
+    ],
+)
+def test_get_region_from_country_own_country_region(country, expected_region):
+    assert get_region_from_country(country) == expected_region  # act
+
+
+@pytest.mark.parametrize(
+    ("country", "expected_region"),
+    [
         ("JP", "jp"),
         ("US", "na"),
-        ("IN", "ap"),
+        ("DE", "we"),
+        ("AU", "pa"),
+        ("SG", "ap"),
+        ("ZA", "ee"),
+        ("AR", "la"),
     ],
 )
 def test_get_region_from_country(country, expected_region):
@@ -1329,3 +1351,138 @@ def test_get_region_from_country(country, expected_region):
 
 def test_get_region_from_country_returns_none_when_country_not_mapped():
     assert get_region_from_country("XX") is None  # act
+
+
+@pytest.fixture
+def mock_get_gc_price_list_by_currency(mocker):
+    return mocker.patch(
+        "adobe_vipm.flows.global_customer.get_gc_price_list_by_currency",
+        autospec=True,
+    )
+
+
+@pytest.mark.parametrize(
+    "vendor_external_id",
+    [
+        "prc-adobe-com-t1-na-usd-01",
+        "prc-adobe-com-t1-na-usd",
+        "PRC-ADOBE-COM-T1-NA-USD-01",
+    ],
+)
+def test_get_price_list_id_matches_whole_region_currency_segment(
+    mocker, gc_agreement_deployment, mock_get_gc_price_list_by_currency, vendor_external_id
+):
+    mock_get_gc_price_list_by_currency.return_value = [
+        {"id": "PRC-111-111-111", "externalIds": {"vendor": "prc-adobe-com-t1-xna-usd-01"}},
+        {"id": "PRC-222-222-222", "externalIds": {"vendor": "prc-adobe-com-t1-na-usdx-01"}},
+        {"id": "PRC-333-333-333", "externalIds": {"vendor": vendor_external_id}},
+    ]
+    gc_agreement_deployment.price_list_id = None
+
+    result = get_price_list_id(mocker.sentinel.mpt_client, gc_agreement_deployment)
+
+    assert result == "PRC-333-333-333"
+
+
+@pytest.mark.parametrize(
+    "external_ids",
+    [
+        {"vendor": "prc-adobe-com-t1-xna-usd-01"},
+        {"vendor": "prc-adobe-com-t1-na-usdx-01"},
+        {"vendor": "prc-adobe-com-t1na-usd01"},
+        {"vendor": None},
+        {},
+        None,
+    ],
+)
+def test_get_price_list_id_ignores_region_currency_inside_another_token(
+    mocker, gc_agreement_deployment, mock_get_gc_price_list_by_currency, external_ids
+):
+    mock_get_gc_price_list_by_currency.return_value = [
+        {"id": "PRC-111-111-111", "externalIds": external_ids},
+    ]
+    gc_agreement_deployment.price_list_id = None
+
+    result = get_price_list_id(mocker.sentinel.mpt_client, gc_agreement_deployment)
+
+    assert (result, gc_agreement_deployment.status) == (None, STATUS_GC_ERROR)
+
+
+def test_get_price_list_id_lists_only_local_price_lists_when_more_than_one(
+    mocker, gc_agreement_deployment, mock_get_gc_price_list_by_currency
+):
+    mock_get_gc_price_list_by_currency.return_value = [
+        {"id": "PRC-111-111-111", "externalIds": {"vendor": "prc-adobe-com-t1-na-usd-01"}},
+        {"id": "PRC-222-222-222", "externalIds": {"vendor": "prc-adobe-com-t1-na-usd-02"}},
+        {"id": "PRC-333-333-333", "externalIds": {"vendor": "prc-adobe-com-t1-we-usd-01"}},
+    ]
+    gc_agreement_deployment.price_list_id = None
+
+    result = get_price_list_id(mocker.sentinel.mpt_client, gc_agreement_deployment)
+
+    assert (result, gc_agreement_deployment.error_description) == (
+        None,
+        (
+            "There is more than one price list available for currency 'USD' and region 'na':"
+            "['PRC-111-111-111', 'PRC-222-222-222'].Please update the price list column with the "
+            "selected value"
+        ),
+    )
+
+
+def test_get_price_list_id_reports_unmapped_country(
+    mocker, gc_agreement_deployment, mock_get_gc_price_list_by_currency
+):
+    gc_agreement_deployment.price_list_id = None
+    gc_agreement_deployment.deployment_country = "XX"
+
+    result = get_price_list_id(mocker.sentinel.mpt_client, gc_agreement_deployment)
+
+    assert (
+        result,
+        gc_agreement_deployment.status,
+        gc_agreement_deployment.error_description,
+        mock_get_gc_price_list_by_currency.called,
+    ) == (
+        None,
+        STATUS_GC_ERROR,
+        (
+            "The country 'XX' is not mapped to a region. "
+            "Please update the price list column with the selected value"
+        ),
+        False,
+    )
+
+
+def test_region_country_mapping_lists_each_country_once():
+    mapping = json.loads(MAPPING_PATH.read_text(encoding="utf-8"))
+    countries = [country for entry in mapping for country in entry["countries"]]
+
+    result = len(countries)
+
+    assert result == len(set(countries))
+
+
+def test_get_price_list_id_stores_country_price_list(
+    mocker, gc_agreement_deployment, mock_get_gc_price_list_by_currency
+):
+    gc_agreement_deployment.deployment_country = "IN"
+    gc_agreement_deployment.price_list_id = None
+    mock_get_gc_price_list_by_currency.return_value = [
+        {"id": "PRC-AP", "externalIds": {"vendor": "prc-adobe-com-t1-ap-usd-01"}},
+        {"id": "PRC-IN", "externalIds": {"vendor": "prc-adobe-com-t1-in-usd-01"}},
+    ]
+
+    result = get_price_list_id(mocker.sentinel.mpt_client, gc_agreement_deployment)
+
+    assert (result, gc_agreement_deployment.price_list_id) == ("PRC-IN", "PRC-IN")
+
+
+def test_get_price_list_id_reuses_stored_price_list(
+    mocker, gc_agreement_deployment, mock_get_gc_price_list_by_currency
+):
+    gc_agreement_deployment.deployment_country = "IN"
+
+    result = get_price_list_id(mocker.sentinel.mpt_client, gc_agreement_deployment)
+
+    assert (result, mock_get_gc_price_list_by_currency.call_count) == ("PRC-123-123-123", 0)
