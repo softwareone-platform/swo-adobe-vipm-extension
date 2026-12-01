@@ -16,7 +16,6 @@ from mpt_extension_sdk.mpt_http.mpt import (
     get_agreement_subscription_by_external_id,
     get_asset_template_by_name,
     get_authorizations_by_currency_and_seller_id,
-    get_gc_price_list_by_currency,
     get_licensee,
     get_listing_by_id,
     get_listings_by_price_list_and_seller_and_authorization,
@@ -47,6 +46,7 @@ from adobe_vipm.flows.constants import (
     ItemTermsModel,
     Param,
 )
+from adobe_vipm.flows.mpt import get_cached_gc_price_lists_by_currency
 from adobe_vipm.flows.utils import (
     get_address,
     get_market_segment,
@@ -213,7 +213,7 @@ def get_price_list_id(mpt_client, agreement_deployment):
         return None
 
     try:
-        price_lists = get_gc_price_list_by_currency(
+        price_lists = get_cached_gc_price_lists_by_currency(
             mpt_client,
             agreement_deployment.product_id,
             agreement_deployment.deployment_currency,

@@ -6,7 +6,12 @@ import pytest
 
 from adobe_vipm.adobe.constants import AdobeSubscriptionStatus, ThreeYearCommitmentStatus
 from adobe_vipm.adobe.errors import AdobeAPIError
-from adobe_vipm.airtable.models import STATUS_GC_ERROR, get_sku_price
+from adobe_vipm.airtable.models import (
+    STATUS_GC_ERROR,
+    AirTableBaseInfo,
+    get_gc_agreement_deployment_model,
+    get_sku_price,
+)
 from adobe_vipm.flows.constants import TEMPLATE_ASSET_DEFAULT, ItemTermsModel, Param
 from adobe_vipm.flows.errors import AirTableAPIError, MPTAPIError
 from adobe_vipm.flows.global_customer import (
@@ -45,6 +50,18 @@ def gc_agreement_deployment(mocker):
     gc_agreement_deployment.updated_by = "Stu"
 
     return gc_agreement_deployment
+
+
+@pytest.fixture
+def gc_agreement_deployment_factory(mocker):
+    deployment_model = get_gc_agreement_deployment_model(
+        AirTableBaseInfo(api_key="api-key", base_id="base-id")
+    )
+
+    def factory(**fields):
+        return mocker.create_autospec(deployment_model, instance=True, **fields)
+
+    return factory
 
 
 @pytest.fixture
@@ -198,8 +215,8 @@ def test_check_gc_agreement_deployments_get_price_list_error(
         errors={"id": ["The value of 'id' does not match expected format."]},
     )
     error = MPTAPIError(400, error_data)
-    mocked_get_gc_price_list_by_currency = mocker.patch(
-        "adobe_vipm.flows.global_customer.get_gc_price_list_by_currency",
+    mocked_get_gc_price_lists_by_currency = mocker.patch(
+        "adobe_vipm.flows.mpt.get_gc_price_lists_by_currency",
         side_effect=error,
     )
     mocked_get_authorizations_by_currency_and_seller_id = mocker.patch(
@@ -218,15 +235,15 @@ def test_check_gc_agreement_deployments_get_price_list_error(
 
     mocked_gc_agreement_deployments_model.all.assert_called_once()
     mocked_get_authorizations_by_currency_and_seller_id.assert_called_once()
-    mocked_get_gc_price_list_by_currency.assert_called_once()
+    mocked_get_gc_price_lists_by_currency.assert_called_once()
 
 
 def test_check_gc_agreement_deployments_no_price_list(
     mocker, mock_adobe_client, settings, mpt_error_factory, gc_agreement_deployment
 ):
     mocked_gc_agreement_deployments_model = mocker.MagicMock()
-    mocked_get_gc_price_list_by_currency = mocker.patch(
-        "adobe_vipm.flows.global_customer.get_gc_price_list_by_currency",
+    mocked_get_gc_price_lists_by_currency = mocker.patch(
+        "adobe_vipm.flows.mpt.get_gc_price_lists_by_currency",
         return_value=[],
     )
     mocker.patch(
@@ -239,7 +256,7 @@ def test_check_gc_agreement_deployments_no_price_list(
     check_gc_agreement_deployments()  # act
 
     mocked_gc_agreement_deployments_model.all.assert_called_once()
-    mocked_get_gc_price_list_by_currency.assert_called_once()
+    mocked_get_gc_price_lists_by_currency.assert_called_once()
 
 
 def test_check_gc_agreement_deployments_get_price_more_than_one(
@@ -250,8 +267,8 @@ def test_check_gc_agreement_deployments_get_price_more_than_one(
         {"id": "PRC-111-111-111", "externalIds": {"vendor": "prc-adobe-com-t1-na-usd-01"}},
         {"id": "PRC-222-222-222", "externalIds": {"vendor": "prc-adobe-com-t1-na-usd-02"}},
     ]
-    mocked_get_gc_price_list_by_currency = mocker.patch(
-        "adobe_vipm.flows.global_customer.get_gc_price_list_by_currency",
+    mocked_get_gc_price_lists_by_currency = mocker.patch(
+        "adobe_vipm.flows.mpt.get_gc_price_lists_by_currency",
         return_value=price_lists,
     )
     mocker.patch(
@@ -264,7 +281,7 @@ def test_check_gc_agreement_deployments_get_price_more_than_one(
     check_gc_agreement_deployments()  # act
 
     mocked_gc_agreement_deployments_model.all.assert_called_once()
-    mocked_get_gc_price_list_by_currency.assert_called_once()
+    mocked_get_gc_price_lists_by_currency.assert_called_once()
     assert gc_agreement_deployment.status == STATUS_GC_ERROR
     assert "PRC-111-111-111" in gc_agreement_deployment.error_description
     assert "PRC-222-222-222" in gc_agreement_deployment.error_description
@@ -279,8 +296,8 @@ def test_check_gc_agreement_deployments_get_listing_error(
         "id": "PRC-123-123-123",
         "externalIds": {"vendor": "prc-adobe-com-t1-na-usd-01"},
     }
-    mocked_get_gc_price_list_by_currency = mocker.patch(
-        "adobe_vipm.flows.global_customer.get_gc_price_list_by_currency",
+    mocked_get_gc_price_lists_by_currency = mocker.patch(
+        "adobe_vipm.flows.mpt.get_gc_price_lists_by_currency",
         return_value=[price_list],
     )
     error_data = mpt_error_factory(
@@ -306,7 +323,7 @@ def test_check_gc_agreement_deployments_get_listing_error(
     check_gc_agreement_deployments()  # act
 
     mocked_gc_agreement_deployments_model.all.assert_called_once()
-    mocked_get_gc_price_list_by_currency.assert_called_once()
+    mocked_get_gc_price_lists_by_currency.assert_called_once()
     mocked_get_listings_by_price_list_and_seller_and_authorization.assert_called_once()
 
 
@@ -1354,9 +1371,9 @@ def test_get_region_from_country_returns_none_when_country_not_mapped():
 
 
 @pytest.fixture
-def mock_get_gc_price_list_by_currency(mocker):
+def mock_get_gc_price_lists_by_currency(mocker):
     return mocker.patch(
-        "adobe_vipm.flows.global_customer.get_gc_price_list_by_currency",
+        "adobe_vipm.flows.mpt.get_gc_price_lists_by_currency",
         autospec=True,
     )
 
@@ -1370,9 +1387,9 @@ def mock_get_gc_price_list_by_currency(mocker):
     ],
 )
 def test_get_price_list_id_matches_whole_region_currency_segment(
-    mocker, gc_agreement_deployment, mock_get_gc_price_list_by_currency, vendor_external_id
+    mocker, gc_agreement_deployment, mock_get_gc_price_lists_by_currency, vendor_external_id
 ):
-    mock_get_gc_price_list_by_currency.return_value = [
+    mock_get_gc_price_lists_by_currency.return_value = [
         {"id": "PRC-111-111-111", "externalIds": {"vendor": "prc-adobe-com-t1-xna-usd-01"}},
         {"id": "PRC-222-222-222", "externalIds": {"vendor": "prc-adobe-com-t1-na-usdx-01"}},
         {"id": "PRC-333-333-333", "externalIds": {"vendor": vendor_external_id}},
@@ -1396,9 +1413,9 @@ def test_get_price_list_id_matches_whole_region_currency_segment(
     ],
 )
 def test_get_price_list_id_ignores_region_currency_inside_another_token(
-    mocker, gc_agreement_deployment, mock_get_gc_price_list_by_currency, external_ids
+    mocker, gc_agreement_deployment, mock_get_gc_price_lists_by_currency, external_ids
 ):
-    mock_get_gc_price_list_by_currency.return_value = [
+    mock_get_gc_price_lists_by_currency.return_value = [
         {"id": "PRC-111-111-111", "externalIds": external_ids},
     ]
     gc_agreement_deployment.price_list_id = None
@@ -1409,9 +1426,9 @@ def test_get_price_list_id_ignores_region_currency_inside_another_token(
 
 
 def test_get_price_list_id_lists_only_local_price_lists_when_more_than_one(
-    mocker, gc_agreement_deployment, mock_get_gc_price_list_by_currency
+    mocker, gc_agreement_deployment, mock_get_gc_price_lists_by_currency
 ):
-    mock_get_gc_price_list_by_currency.return_value = [
+    mock_get_gc_price_lists_by_currency.return_value = [
         {"id": "PRC-111-111-111", "externalIds": {"vendor": "prc-adobe-com-t1-na-usd-01"}},
         {"id": "PRC-222-222-222", "externalIds": {"vendor": "prc-adobe-com-t1-na-usd-02"}},
         {"id": "PRC-333-333-333", "externalIds": {"vendor": "prc-adobe-com-t1-we-usd-01"}},
@@ -1431,7 +1448,7 @@ def test_get_price_list_id_lists_only_local_price_lists_when_more_than_one(
 
 
 def test_get_price_list_id_reports_unmapped_country(
-    mocker, gc_agreement_deployment, mock_get_gc_price_list_by_currency
+    mocker, gc_agreement_deployment, mock_get_gc_price_lists_by_currency
 ):
     gc_agreement_deployment.price_list_id = None
     gc_agreement_deployment.deployment_country = "XX"
@@ -1442,7 +1459,7 @@ def test_get_price_list_id_reports_unmapped_country(
         result,
         gc_agreement_deployment.status,
         gc_agreement_deployment.error_description,
-        mock_get_gc_price_list_by_currency.called,
+        mock_get_gc_price_lists_by_currency.called,
     ) == (
         None,
         STATUS_GC_ERROR,
@@ -1464,11 +1481,11 @@ def test_region_country_mapping_lists_each_country_once():
 
 
 def test_get_price_list_id_stores_country_price_list(
-    mocker, gc_agreement_deployment, mock_get_gc_price_list_by_currency
+    mocker, gc_agreement_deployment, mock_get_gc_price_lists_by_currency
 ):
     gc_agreement_deployment.deployment_country = "IN"
     gc_agreement_deployment.price_list_id = None
-    mock_get_gc_price_list_by_currency.return_value = [
+    mock_get_gc_price_lists_by_currency.return_value = [
         {"id": "PRC-AP", "externalIds": {"vendor": "prc-adobe-com-t1-ap-usd-01"}},
         {"id": "PRC-IN", "externalIds": {"vendor": "prc-adobe-com-t1-in-usd-01"}},
     ]
@@ -1478,11 +1495,62 @@ def test_get_price_list_id_stores_country_price_list(
     assert (result, gc_agreement_deployment.price_list_id) == ("PRC-IN", "PRC-IN")
 
 
+def test_get_price_list_id_finds_price_list_on_second_page(
+    requests_mocker,
+    mpt_client,
+    gc_agreement_deployment,
+    price_lists_url_factory,
+    price_lists_page_factory,
+):
+    gc_agreement_deployment.deployment_country = "IN"
+    gc_agreement_deployment.price_list_id = None
+    first_page = [
+        {"id": f"PRC-{index}", "externalIds": {"vendor": f"prc-adobe-com-t1-r{index}-usd-01"}}
+        for index in range(100)
+    ]
+    requests_mocker.get(
+        price_lists_url_factory("PRD-123-123-123", "USD", 0),
+        json=price_lists_page_factory(first_page, 101),
+    )
+    requests_mocker.get(
+        price_lists_url_factory("PRD-123-123-123", "USD", 100),
+        json=price_lists_page_factory(
+            [{"id": "PRC-IN", "externalIds": {"vendor": "prc-adobe-com-t1-in-usd-01"}}], 101, 100
+        ),
+    )
+
+    result = get_price_list_id(mpt_client, gc_agreement_deployment)
+
+    assert result == "PRC-IN"
+
+
+def test_get_price_list_id_fetches_price_lists_once_per_product_and_currency(
+    mocker, mock_get_gc_price_lists_by_currency, gc_agreement_deployment_factory
+):
+    mock_get_gc_price_lists_by_currency.return_value = [
+        {"id": "PRC-IN", "externalIds": {"vendor": "prc-adobe-com-t1-in-usd-01"}},
+    ]
+    first_deployment, second_deployment = (
+        gc_agreement_deployment_factory(
+            product_id="PRD-123-123-123",
+            deployment_currency="USD",
+            deployment_country="IN",
+            price_list_id=None,
+        )
+        for _ in range(2)
+    )
+    get_price_list_id(mocker.sentinel.mpt_client, first_deployment)
+
+    result = get_price_list_id(mocker.sentinel.mpt_client, second_deployment)
+
+    assert (result, mock_get_gc_price_lists_by_currency.call_count) == ("PRC-IN", 1)
+
+
 def test_get_price_list_id_reuses_stored_price_list(
-    mocker, gc_agreement_deployment, mock_get_gc_price_list_by_currency
+    mocker, gc_agreement_deployment, mock_get_gc_price_lists_by_currency
 ):
     gc_agreement_deployment.deployment_country = "IN"
 
     result = get_price_list_id(mocker.sentinel.mpt_client, gc_agreement_deployment)
 
-    assert (result, mock_get_gc_price_list_by_currency.call_count) == ("PRC-123-123-123", 0)
+    assert (result, mock_get_gc_price_lists_by_currency.call_count) == ("PRC-123-123-123", 0)
