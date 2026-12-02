@@ -2,9 +2,17 @@ import pytest
 from mpt_extension_sdk.mpt_http.mpt import get_agreements_by_query
 
 from adobe_vipm.adobe.constants import AdobeSubscriptionStatus
+from adobe_vipm.flows.mpt import get_cached_gc_price_lists_by_currency
 from adobe_vipm.flows.sync.agreement import AgreementSyncer
 from adobe_vipm.flows.sync.price_manager import PriceManager
 from adobe_vipm.flows.sync.subscription import SubscriptionSyncer
+
+
+@pytest.fixture(autouse=True)
+def clear_gc_price_lists_cache():
+    get_cached_gc_price_lists_by_currency.cache_clear()
+    yield
+    get_cached_gc_price_lists_by_currency.cache_clear()
 
 
 @pytest.fixture
@@ -296,3 +304,26 @@ def price_manager_factory(mocker):
         )
 
     return _factory
+
+
+@pytest.fixture
+def price_lists_url_factory():
+    def factory(product_id, currency, offset):
+        return (
+            "https://localhost/public/v1/catalog/price-lists"
+            f"?eq(product.id,'{product_id}')&eq(currency,'{currency}')&order=id"
+            f"&limit=100&offset={offset}"
+        )
+
+    return factory
+
+
+@pytest.fixture
+def price_lists_page_factory():
+    def factory(price_lists, total, offset=0):
+        return {
+            "$meta": {"pagination": {"offset": offset, "limit": 100, "total": total}},
+            "data": price_lists,
+        }
+
+    return factory

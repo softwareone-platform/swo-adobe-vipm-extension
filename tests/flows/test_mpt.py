@@ -1,4 +1,5 @@
 import pytest
+from mpt_extension_sdk.mpt_http.wrap_http_error import MPTHttpError
 
 from adobe_vipm.adobe.constants import (
     ThreeYearCommitmentStatus,
@@ -7,6 +8,7 @@ from adobe_vipm.flows.constants import Param
 from adobe_vipm.flows.mpt import (
     get_agreements_by_3yc_commitment_request_invitation,
     get_agreements_by_3yc_commitment_request_status,
+    get_gc_price_lists_by_currency,
 )
 
 
@@ -70,3 +72,105 @@ def test_get_agreements_by_3yc_commitment_request_invitation(
     )  # act
 
     mock_mpt_get_agreements_by_query.assert_called_once_with(mock_mpt_client, rql_query)
+
+
+def test_get_gc_price_lists_by_currency_reads_all_pages(
+    requests_mocker, mpt_client, price_lists_url_factory, price_lists_page_factory
+):
+    requests_mocker.get(
+        price_lists_url_factory("PRD-1111-1111", "USD", 0),
+        json=price_lists_page_factory([{"id": "PRC-1"}, {"id": "PRC-2"}], 3),
+    )
+    requests_mocker.get(
+        price_lists_url_factory("PRD-1111-1111", "USD", 2),
+        json=price_lists_page_factory([{"id": "PRC-3"}], 3, 2),
+    )
+
+    result = get_gc_price_lists_by_currency(mpt_client, "PRD-1111-1111", "USD")
+
+    assert result == [{"id": "PRC-1"}, {"id": "PRC-2"}, {"id": "PRC-3"}]
+
+
+def test_get_gc_price_lists_by_currency_single_page(
+    requests_mocker, mpt_client, price_lists_url_factory, price_lists_page_factory
+):
+    requests_mocker.get(
+        price_lists_url_factory("PRD-1111-1111", "USD", 0),
+        json=price_lists_page_factory([{"id": "PRC-1"}], 1),
+    )
+
+    result = get_gc_price_lists_by_currency(mpt_client, "PRD-1111-1111", "USD")
+
+    assert result == [{"id": "PRC-1"}]
+
+
+def test_get_gc_price_lists_by_currency_stops_on_empty_page(
+    requests_mocker, mpt_client, price_lists_url_factory, price_lists_page_factory
+):
+    requests_mocker.get(
+        price_lists_url_factory("PRD-1111-1111", "USD", 0),
+        json=price_lists_page_factory([], 5),
+    )
+
+    result = get_gc_price_lists_by_currency(mpt_client, "PRD-1111-1111", "USD")
+
+    assert result == []
+
+
+def test_get_gc_price_lists_by_currency_http_error(
+    requests_mocker, mpt_client, price_lists_url_factory
+):
+    requests_mocker.get(
+        price_lists_url_factory("PRD-1111-1111", "USD", 0),
+        status=400,
+        body="Bad Request",
+    )
+
+    with pytest.raises(MPTHttpError):
+        get_gc_price_lists_by_currency(mpt_client, "PRD-1111-1111", "USD")
+
+
+def test_get_gc_price_lists_by_currency_keeps_price_list_repeated_across_pages_once(
+    requests_mocker, mpt_client, price_lists_url_factory, price_lists_page_factory
+):
+    requests_mocker.get(
+        price_lists_url_factory("PRD-1111-1111", "USD", 0),
+        json=price_lists_page_factory([{"id": "PRC-1"}, {"id": "PRC-2"}], 3),
+    )
+    requests_mocker.get(
+        price_lists_url_factory("PRD-1111-1111", "USD", 2),
+        json=price_lists_page_factory([{"id": "PRC-2"}], 3, 2),
+    )
+
+    result = get_gc_price_lists_by_currency(mpt_client, "PRD-1111-1111", "USD")
+
+    assert result == [{"id": "PRC-1"}, {"id": "PRC-2"}]
+
+
+def test_get_gc_price_lists_by_currency_without_total_stops_on_short_page(
+    requests_mocker, mpt_client, price_lists_url_factory
+):
+    first_page = [{"id": f"PRC-{index}"} for index in range(100)]
+    requests_mocker.get(
+        price_lists_url_factory("PRD-1111-1111", "USD", 0), json={"data": first_page}
+    )
+    requests_mocker.get(
+        price_lists_url_factory("PRD-1111-1111", "USD", 100), json={"data": [{"id": "PRC-100"}]}
+    )
+
+    result = get_gc_price_lists_by_currency(mpt_client, "PRD-1111-1111", "USD")
+
+    assert result == [*first_page, {"id": "PRC-100"}]
+
+
+def test_get_gc_price_lists_by_currency_encodes_query_values(
+    requests_mocker, mpt_client, price_lists_url_factory, price_lists_page_factory
+):
+    requests_mocker.get(
+        price_lists_url_factory("PRD-1111-1111", "US%26D", 0),
+        json=price_lists_page_factory([{"id": "PRC-1"}], 1),
+    )
+
+    result = get_gc_price_lists_by_currency(mpt_client, "PRD-1111-1111", "US&D")
+
+    assert result == [{"id": "PRC-1"}]
