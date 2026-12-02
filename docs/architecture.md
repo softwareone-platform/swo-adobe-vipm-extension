@@ -123,7 +123,10 @@ extension (`pyproject.toml` `[project.entry-points."swo.mpt.ext"]` ->
 3. **Validation** (`flows/validation/`) — `validate_order()` in `base.py` routes to
    per-type validators (`purchase.py`, `change.py`, `transfer.py`, `termination.py`).
 4. **Sync** (`flows/sync/`) — Adobe-to-MPT synchronisation for `agreement.py`,
-   `subscription.py`, and `asset.py`, with `price_manager.py` for pricing.
+   `subscription.py`, and `asset.py`, with `price_manager.py` for pricing. A
+   scheduled (`1009`) Adobe subscription carries pre-activation data, so until it
+   activates the agreement sync updates only its `autoRenew` flag and its Renewal
+   quantity and Last sync date parameters on the Marketplace subscription.
 5. **Integration clients** — the Adobe client (`adobe/`), Airtable (`airtable/`),
    and notification helpers (`notifications.py`) wrap external systems.
 

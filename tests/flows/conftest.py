@@ -138,8 +138,8 @@ def mock_get_gc_agreement_deployment_model(mocker):
 
 
 @pytest.fixture
-def mock_get_subscriptions_for_update(mocker, mocked_agreement_syncer):
-    return mocker.patch.object(AgreementSyncer, "_get_subscriptions_for_update", spec=True)
+def mock_split_subscriptions_for_sync(mocker, mocked_agreement_syncer):
+    return mocker.patch.object(AgreementSyncer, "_split_subscriptions_for_sync", spec=True)
 
 
 @pytest.fixture
