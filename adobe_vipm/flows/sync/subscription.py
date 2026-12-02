@@ -4,10 +4,13 @@ import traceback
 
 from mpt_extension_sdk.mpt_http import mpt
 from mpt_extension_sdk.mpt_http.base import MPTClient
+from mpt_extension_sdk.mpt_http.wrap_http_error import MPTError as SDKMPTError
+from requests.exceptions import RequestException
 
 from adobe_vipm.flows.constants import Param
 from adobe_vipm.flows.sync.price_manager import PriceManager
 from adobe_vipm.flows.utils import notification
+from adobe_vipm.flows.utils.parameter import get_fulfillment_parameter
 from adobe_vipm.flows.utils.template import get_template_data_by_adobe_subscription
 
 logger = logging.getLogger(__name__)
@@ -96,6 +99,71 @@ class SubscriptionSyncer:
             notification.notify_agreement_unhandled_exception_in_teams(
                 self._agreement_id, traceback.format_exc()
             )
+
+    def sync_scheduled(self, scheduled_subscriptions: list[tuple[dict, dict]]) -> None:
+        """
+        Sync only the auto-renewal settings of scheduled (1009) Adobe subscriptions.
+
+        Args:
+            scheduled_subscriptions: (mpt subscription, adobe subscription) pairs.
+        """
+        for mpt_subscription, adobe_subscription in scheduled_subscriptions:
+            self._update_scheduled_subscription(mpt_subscription, adobe_subscription)
+
+    def _update_scheduled_subscription(
+        self, mpt_subscription: dict, adobe_subscription: dict
+    ) -> None:
+        auto_renewal_enabled = adobe_subscription["autoRenewal"]["enabled"]
+        adobe_renewal_quantity = adobe_subscription["autoRenewal"].get(Param.RENEWAL_QUANTITY.value)
+        renewal_quantity = "" if adobe_renewal_quantity is None else str(adobe_renewal_quantity)
+        mpt_renewal_quantity = get_fulfillment_parameter(
+            mpt_subscription, Param.RENEWAL_QUANTITY.value
+        ).get("value")
+        if (
+            mpt_subscription.get("autoRenew") == auto_renewal_enabled
+            and mpt_renewal_quantity == renewal_quantity
+        ):
+            return
+
+        fulfillment_params = {
+            "fulfillment": [
+                {"externalId": Param.RENEWAL_QUANTITY.value, "value": renewal_quantity},
+                {
+                    "externalId": Param.LAST_SYNC_DATE.value,
+                    "value": dt.datetime.now(tz=dt.UTC).date().isoformat(),
+                },
+            ],
+        }
+        if self._dry_run:
+            logger.info(
+                "Dry run mode: skipping auto-renewal update of scheduled subscription %s with: "
+                "autoRenew: %s, parameters: %s",
+                mpt_subscription["id"],
+                auto_renewal_enabled,
+                fulfillment_params,
+            )
+            return
+
+        try:
+            mpt.update_agreement_subscription(
+                self._mpt_client,
+                mpt_subscription["id"],
+                parameters=fulfillment_params,
+                autoRenew=auto_renewal_enabled,
+            )
+        except (SDKMPTError, RequestException):
+            logger.exception(
+                "Failed to update auto-renewal of scheduled subscription %s.",
+                mpt_subscription["id"],
+            )
+            return
+
+        logger.info(
+            "Updated auto-renewal of scheduled subscription %s: autoRenew=%s, renewalQuantity=%s",
+            mpt_subscription["id"],
+            auto_renewal_enabled,
+            renewal_quantity,
+        )
 
     def _update_subscription(
         self,

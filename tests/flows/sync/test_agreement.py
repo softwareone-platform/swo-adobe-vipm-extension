@@ -1,7 +1,9 @@
+import json
 import logging
 from unittest import mock
 
 import pytest
+import requests
 from freezegun import freeze_time
 
 from adobe_vipm.adobe import constants
@@ -34,6 +36,8 @@ from adobe_vipm.flows.sync.agreement import (
     sync_agreements_by_renewal_date,
     sync_all_agreements,
 )
+from adobe_vipm.flows.sync.price_manager import PriceManager
+from adobe_vipm.flows.sync.subscription import SubscriptionSyncer
 
 
 def test_agreement_syncer_sync_dry_run(
@@ -2018,13 +2022,13 @@ def test_sync_global_customer_update_not_required(
     mock_adobe_client,
     mock_mpt_update_agreement,
     adobe_customer_factory,
-    mock_get_subscriptions_for_update,
+    mock_split_subscriptions_for_sync,
     mock_get_agreements_by_customer_deployments,
     mock_check_update_airtable_missing_deployments,
     mock_get_prices_for_skus,
     mock_mpt_get_agreement,
 ):
-    mock_get_subscriptions_for_update.return_value = []
+    mock_split_subscriptions_for_sync.return_value = ([], [])
     mock_get_agreements_by_customer_deployments.return_value = []
     agreement = agreement_factory(
         fulfillment_parameters=[
@@ -2137,14 +2141,14 @@ def test_sync_global_customer_no_active_deployments(
     mock_mpt_update_agreement,
     adobe_customer_factory,
     mock_add_missing_subscriptions_and_assets,
-    mock_get_subscriptions_for_update,
+    mock_split_subscriptions_for_sync,
     mock_get_agreements_by_customer_deployments,
     mock_get_prices_for_skus,
     mock_get_gc_agreement_deployments_by_main_agreement,
     mock_mpt_get_agreement,
 ):
     mock_adobe_client.get_customer_deployments_active_status.return_value = []
-    mock_get_subscriptions_for_update.return_value = []
+    mock_split_subscriptions_for_sync.return_value = ([], [])
     mock_adobe_client.get_customer.return_value = adobe_customer_factory(global_sales_enabled=True)
     agreement = agreement_factory()
     mock_mpt_get_agreement.return_value = agreement
@@ -2156,7 +2160,7 @@ def test_sync_global_customer_no_active_deployments(
     mock_get_gc_agreement_deployments_by_main_agreement.assert_not_called()
     mock_get_agreements_by_customer_deployments.assert_not_called()
     mock_add_missing_subscriptions_and_assets.assert_called_once()
-    mock_get_subscriptions_for_update.assert_called()
+    mock_split_subscriptions_for_sync.assert_called()
     mock_adobe_client.get_customer_deployments_active_status.assert_called_once()
     assert mock_mpt_update_agreement.mock_calls == [
         mocker.call(
@@ -3258,7 +3262,7 @@ def test_sync_agreement_skips_inactive_agreement(
     mock_update_last_sync_date.assert_not_called()
 
 
-def test_get_subscriptions_for_update_skip_adobe_inactive(
+def test_split_subscriptions_for_sync_skip_adobe_inactive(
     mock_mpt_client,
     mock_adobe_client,
     adobe_customer_factory,
@@ -3271,29 +3275,446 @@ def test_get_subscriptions_for_update_skip_adobe_inactive(
         adobe_subscription_factory(status=AdobeSubscriptionStatus.INACTIVE.value)
     ]
 
-    result = mocked_agreement_syncer._get_subscriptions_for_update(agreement_factory())
+    result = mocked_agreement_syncer._split_subscriptions_for_sync(agreement_factory())
 
-    assert result == []
+    assert result == ([], [])
 
 
-def test_get_subscriptions_for_update_skips_scheduled(
-    mock_mpt_client,
-    mock_adobe_client,
-    adobe_customer_factory,
+def test_terminate_inactive_subscription_dry_run(
+    caplog,
+    subscriptions_factory,
+    mock_mpt_get_template_by_name,
+    mock_mpt_terminate_subscription,
+    mock_mpt_update_agreement_subscription,
+    mocked_agreement_syncer,
+):
+    mock_mpt_get_template_by_name.return_value = {"id": "TPL-1234", "name": "Expired"}
+    mocked_agreement_syncer._dry_run = True
+
+    with caplog.at_level(logging.INFO):
+        mocked_agreement_syncer._terminate_inactive_subscription(subscriptions_factory()[0])  # act
+
+    mock_mpt_get_template_by_name.assert_called_once()
+    mock_mpt_terminate_subscription.assert_not_called()
+    mock_mpt_update_agreement_subscription.assert_not_called()
+    assert "Dry run mode: skipping update agreement subscription" in caplog.text
+    assert "Dry run mode: skipping terminate subscription from agreement" in caplog.text
+
+
+def test_split_subscriptions_for_sync_skips_scheduled(
     agreement_factory,
     adobe_subscription_factory,
     mock_mpt_terminate_subscription,
     mock_mpt_get_agreement_subscription,
+    mock_mpt_update_agreement_subscription,
     mocked_agreement_syncer,
+    mpt_scheduled_subscription_factory,
 ):
-    mocked_agreement_syncer._adobe_subscriptions = [
-        adobe_subscription_factory(status=AdobeSubscriptionStatus.SCHEDULED.value)
-    ]
+    mpt_subscription = mpt_scheduled_subscription_factory(auto_renew=True, renewal_quantity="38")
+    adobe_subscription = adobe_subscription_factory(
+        subscription_id="86e53d5d5941a299e229a1da8177d3NA",
+        status=AdobeSubscriptionStatus.SCHEDULED.value,
+        autorenewal_enabled=False,
+        current_quantity=0,
+        renewal_quantity=0,
+    )
+    mocked_agreement_syncer._adobe_subscriptions = [adobe_subscription]
+    mock_mpt_get_agreement_subscription.return_value = mpt_subscription
 
-    result = mocked_agreement_syncer._get_subscriptions_for_update(agreement_factory())
+    result = mocked_agreement_syncer._split_subscriptions_for_sync(
+        agreement_factory(subscriptions=[mpt_subscription])
+    )
 
-    assert result == []
+    assert result == ([], [(mpt_subscription, adobe_subscription)])
     mock_mpt_terminate_subscription.assert_not_called()
+    mock_mpt_update_agreement_subscription.assert_not_called()
+
+
+@freeze_time("2025-06-23")
+def test_sync_deployment_agreements_updates_scheduled_subscription_auto_renewal(
+    mocker,
+    mock_mpt_client,
+    agreement_factory,
+    adobe_subscription_factory,
+    mock_mpt_get_agreement_subscription,
+    mock_mpt_update_agreement_subscription,
+    mocked_agreement_syncer,
+    mpt_scheduled_subscription_factory,
+):
+    mocker.patch.object(AgreementSyncer, "_update_agreement_bussiness_parameters", spec=True)
+    mocker.patch.object(AgreementSyncer, "_update_agreement_profile_parameters", spec=True)
+    mocker.patch.object(AgreementSyncer, "_sync_gc_3yc_agreements", spec=True)
+    mock_full_sync = mocker.patch.object(SubscriptionSyncer, "sync", autospec=True)
+    mpt_subscription = mpt_scheduled_subscription_factory(
+        auto_renew=True,
+        renewal_quantity="38",
+        subscription_id="SUB-2000-3000-4000",
+    )
+    deployment_agreement = agreement_factory(
+        agreement_id="AGR-2119-4550-8674-6000", subscriptions=[mpt_subscription]
+    )
+    mocked_agreement_syncer._adobe_subscriptions = [
+        adobe_subscription_factory(
+            subscription_id="86e53d5d5941a299e229a1da8177d3NA",
+            status=AdobeSubscriptionStatus.SCHEDULED.value,
+            autorenewal_enabled=False,
+            current_quantity=0,
+            renewal_quantity=0,
+        )
+    ]
+    mock_mpt_get_agreement_subscription.return_value = mpt_subscription
+
+    mocked_agreement_syncer._sync_deployment_agreements(  # act
+        [{"deploymentId": "deployment-id", "companyProfile": {"address": {}}}],
+        [deployment_agreement],
+        sync_prices=False,
+    )
+
+    mock_mpt_update_agreement_subscription.assert_called_once_with(
+        mock_mpt_client,
+        "SUB-2000-3000-4000",
+        parameters={
+            "fulfillment": [
+                {"externalId": "renewalQuantity", "value": "0"},
+                {"externalId": "lastSyncDate", "value": "2025-06-23"},
+            ]
+        },
+        autoRenew=False,
+    )
+    mock_full_sync.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("mpt_auto_renew", "mpt_renewal_quantity", "adobe_auto_renew", "adobe_renewal_quantity"),
+    [
+        (True, "38", False, 0),
+        (True, "0", False, 0),
+        (False, "38", False, 0),
+        (False, "0", True, 38),
+    ],
+)
+@freeze_time("2025-06-23")
+def test_sync_agreement_updates_scheduled_subscription_auto_renewal(
+    mpt_client,
+    requests_mocker,
+    agreement_factory,
+    adobe_subscription_factory,
+    mock_mpt_get_agreement_subscription,
+    mock_update_last_sync_date,
+    mocked_agreement_syncer,
+    mpt_scheduled_subscription_factory,
+    mpt_auto_renew,
+    mpt_renewal_quantity,
+    adobe_auto_renew,
+    adobe_renewal_quantity,
+):
+    mpt_subscription = mpt_scheduled_subscription_factory(
+        auto_renew=mpt_auto_renew, renewal_quantity=mpt_renewal_quantity
+    )
+    mocked_agreement_syncer._mpt_client = mpt_client
+    mocked_agreement_syncer._agreement = agreement_factory(
+        subscriptions=[mpt_subscription], assets=[]
+    )
+    mocked_agreement_syncer._adobe_subscriptions = [
+        adobe_subscription_factory(
+            subscription_id="86e53d5d5941a299e229a1da8177d3NA",
+            status=AdobeSubscriptionStatus.SCHEDULED.value,
+            autorenewal_enabled=adobe_auto_renew,
+            current_quantity=0,
+            renewal_quantity=adobe_renewal_quantity,
+        )
+    ]
+    mock_mpt_get_agreement_subscription.return_value = mpt_subscription
+    agreement_url = "https://localhost/public/v1/commerce/agreements/AGR-2119-4550-8674-5962"
+    requests_mocker.put(agreement_url, json={})
+    requests_mocker.get(agreement_url, json=mocked_agreement_syncer._agreement)
+    update_subscription = requests_mocker.put(
+        "https://localhost/public/v1/commerce/subscriptions/SUB-1000-2000-3000",
+        json=mpt_subscription,
+    )
+
+    mocked_agreement_syncer.sync(sync_prices=False)  # act
+
+    assert update_subscription.call_count == 1
+    assert json.loads(update_subscription.calls[0].request.body) == {
+        "parameters": {
+            "fulfillment": [
+                {"externalId": "renewalQuantity", "value": str(adobe_renewal_quantity)},
+                {"externalId": "lastSyncDate", "value": "2025-06-23"},
+            ]
+        },
+        "autoRenew": adobe_auto_renew,
+    }
+
+
+@pytest.mark.parametrize(
+    "adobe_auto_renewal",
+    [
+        {"enabled": False, "renewalQuantity": None},
+        {"enabled": False},
+    ],
+)
+@freeze_time("2025-06-23")
+def test_sync_agreement_scheduled_subscription_without_renewal_quantity(
+    mpt_client,
+    requests_mocker,
+    agreement_factory,
+    adobe_subscription_factory,
+    mock_mpt_get_agreement_subscription,
+    mock_update_last_sync_date,
+    mocked_agreement_syncer,
+    mpt_scheduled_subscription_factory,
+    adobe_auto_renewal,
+):
+    mpt_subscription = mpt_scheduled_subscription_factory(auto_renew=True, renewal_quantity="38")
+    mocked_agreement_syncer._mpt_client = mpt_client
+    mocked_agreement_syncer._agreement = agreement_factory(
+        subscriptions=[mpt_subscription], assets=[]
+    )
+    adobe_subscription = adobe_subscription_factory(
+        subscription_id="86e53d5d5941a299e229a1da8177d3NA",
+        status=AdobeSubscriptionStatus.SCHEDULED.value,
+        current_quantity=0,
+    )
+    adobe_subscription["autoRenewal"] = adobe_auto_renewal
+    mocked_agreement_syncer._adobe_subscriptions = [adobe_subscription]
+    mock_mpt_get_agreement_subscription.return_value = mpt_subscription
+    agreement_url = "https://localhost/public/v1/commerce/agreements/AGR-2119-4550-8674-5962"
+    requests_mocker.put(agreement_url, json={})
+    requests_mocker.get(agreement_url, json=mocked_agreement_syncer._agreement)
+    update_subscription = requests_mocker.put(
+        "https://localhost/public/v1/commerce/subscriptions/SUB-1000-2000-3000",
+        json=mpt_subscription,
+    )
+
+    mocked_agreement_syncer.sync(sync_prices=False)  # act
+
+    assert json.loads(update_subscription.calls[0].request.body) == {
+        "parameters": {
+            "fulfillment": [
+                {"externalId": "renewalQuantity", "value": ""},
+                {"externalId": "lastSyncDate", "value": "2025-06-23"},
+            ]
+        },
+        "autoRenew": False,
+    }
+
+
+@pytest.mark.parametrize(
+    "failed_response",
+    [
+        {"status": 400, "json": {"status": 400, "title": "Bad Request"}},
+        {"body": requests.ConnectionError("connection reset")},
+    ],
+)
+@freeze_time("2025-06-23")
+def test_sync_agreement_continues_after_scheduled_subscription_update_error(
+    caplog,
+    mpt_client,
+    requests_mocker,
+    agreement_factory,
+    adobe_subscription_factory,
+    mock_mpt_get_agreement_subscription,
+    mock_update_last_sync_date,
+    mocked_agreement_syncer,
+    mpt_scheduled_subscription_factory,
+    failed_response,
+):
+    failing_subscription = mpt_scheduled_subscription_factory(
+        auto_renew=True, renewal_quantity="38"
+    )
+    next_subscription = mpt_scheduled_subscription_factory(
+        auto_renew=True,
+        renewal_quantity="10",
+        subscription_id="SUB-1000-2000-4000",
+        adobe_subscription_id="2f1c3e8a7b6d5c4e3f2a1b0c9d8e7fNA",
+    )
+    mocked_agreement_syncer._mpt_client = mpt_client
+    mocked_agreement_syncer._agreement = agreement_factory(
+        subscriptions=[failing_subscription, next_subscription], assets=[]
+    )
+    mocked_agreement_syncer._adobe_subscriptions = [
+        adobe_subscription_factory(
+            subscription_id="86e53d5d5941a299e229a1da8177d3NA",
+            status=AdobeSubscriptionStatus.SCHEDULED.value,
+            autorenewal_enabled=False,
+            current_quantity=0,
+            renewal_quantity=0,
+        ),
+        adobe_subscription_factory(
+            subscription_id="2f1c3e8a7b6d5c4e3f2a1b0c9d8e7fNA",
+            status=AdobeSubscriptionStatus.SCHEDULED.value,
+            autorenewal_enabled=False,
+            current_quantity=0,
+            renewal_quantity=0,
+        ),
+    ]
+    mock_mpt_get_agreement_subscription.side_effect = [failing_subscription, next_subscription]
+    agreement_url = "https://localhost/public/v1/commerce/agreements/AGR-2119-4550-8674-5962"
+    requests_mocker.put(agreement_url, json={})
+    requests_mocker.get(agreement_url, json=mocked_agreement_syncer._agreement)
+    requests_mocker.put(
+        "https://localhost/public/v1/commerce/subscriptions/SUB-1000-2000-3000",
+        **failed_response,
+    )
+    next_update = requests_mocker.put(
+        "https://localhost/public/v1/commerce/subscriptions/SUB-1000-2000-4000",
+        json=next_subscription,
+    )
+
+    mocked_agreement_syncer.sync(sync_prices=False)  # act
+
+    assert json.loads(next_update.calls[0].request.body) == {
+        "parameters": {
+            "fulfillment": [
+                {"externalId": "renewalQuantity", "value": "0"},
+                {"externalId": "lastSyncDate", "value": "2025-06-23"},
+            ]
+        },
+        "autoRenew": False,
+    }
+    assert (
+        "Failed to update auto-renewal of scheduled subscription SUB-1000-2000-3000."
+        in caplog.messages
+    )
+    mock_update_last_sync_date.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    "scheduled_update_result",
+    [None, requests.ConnectionError("connection reset")],
+)
+@freeze_time("2025-06-23")
+def test_sync_agreement_full_syncs_active_next_to_scheduled_subscription(
+    mocker,
+    mock_mpt_client,
+    agreement_factory,
+    subscriptions_factory,
+    adobe_subscription_factory,
+    mock_get_prices_for_skus,
+    mock_mpt_get_agreement_subscription,
+    mock_mpt_update_agreement_subscription,
+    mock_update_last_sync_date,
+    mocked_agreement_syncer,
+    mpt_scheduled_subscription_factory,
+    scheduled_update_result,
+):
+    mock_full_update = mocker.patch.object(
+        SubscriptionSyncer, "_update_subscription", autospec=True
+    )
+    mocker.patch.object(
+        PriceManager, "get_sku_prices_for_agreement_lines", autospec=True, return_value={}
+    )
+    mock_get_prices_for_skus.return_value = {}
+    active_subscription = subscriptions_factory(subscription_id="SUB-1000-2000-5000")[0]
+    scheduled_subscription = mpt_scheduled_subscription_factory(
+        auto_renew=True, renewal_quantity="38"
+    )
+    mocked_agreement_syncer._agreement = agreement_factory(
+        subscriptions=[active_subscription, scheduled_subscription]
+    )
+    active_adobe_subscription = adobe_subscription_factory(
+        subscription_id="a-sub-id", offer_id="65327701CA01A12"
+    )
+    mocked_agreement_syncer._adobe_subscriptions = [
+        active_adobe_subscription,
+        adobe_subscription_factory(
+            subscription_id="86e53d5d5941a299e229a1da8177d3NA",
+            status=AdobeSubscriptionStatus.SCHEDULED.value,
+            autorenewal_enabled=False,
+            current_quantity=0,
+            renewal_quantity=0,
+        ),
+    ]
+    mock_mpt_get_agreement_subscription.side_effect = [active_subscription, scheduled_subscription]
+    mock_mpt_update_agreement_subscription.side_effect = [scheduled_update_result]
+
+    mocked_agreement_syncer.sync(sync_prices=True)  # act
+
+    mock_mpt_update_agreement_subscription.assert_called_once_with(
+        mock_mpt_client,
+        "SUB-1000-2000-3000",
+        parameters={
+            "fulfillment": [
+                {"externalId": "renewalQuantity", "value": "0"},
+                {"externalId": "lastSyncDate", "value": "2025-06-23"},
+            ]
+        },
+        autoRenew=False,
+    )
+    mock_full_update.assert_called_once_with(
+        mock.ANY,
+        mock.ANY,
+        active_adobe_subscription,
+        mock.ANY,
+        active_subscription,
+        sync_prices=True,
+    )
+    mock_update_last_sync_date.assert_called_once()
+
+
+def test_sync_agreement_skips_up_to_date_scheduled_subscription_auto_renewal(
+    agreement_factory,
+    adobe_subscription_factory,
+    mock_mpt_get_agreement_subscription,
+    mock_mpt_update_agreement_subscription,
+    mock_update_last_sync_date,
+    mocked_agreement_syncer,
+    mpt_scheduled_subscription_factory,
+):
+    mpt_subscription = mpt_scheduled_subscription_factory(auto_renew=True, renewal_quantity="38")
+    mocked_agreement_syncer._agreement = agreement_factory(subscriptions=[mpt_subscription])
+    mocked_agreement_syncer._adobe_subscriptions = [
+        adobe_subscription_factory(
+            subscription_id="86e53d5d5941a299e229a1da8177d3NA",
+            status=AdobeSubscriptionStatus.SCHEDULED.value,
+            current_quantity=0,
+            renewal_quantity=38,
+        )
+    ]
+    mock_mpt_get_agreement_subscription.return_value = mpt_subscription
+
+    mocked_agreement_syncer.sync(sync_prices=False)  # act
+
+    mock_mpt_update_agreement_subscription.assert_not_called()
+    mock_update_last_sync_date.assert_called_once()
+
+
+@freeze_time("2025-06-23")
+def test_sync_agreement_scheduled_subscription_auto_renewal_dry_run(
+    caplog,
+    agreement_factory,
+    adobe_subscription_factory,
+    mock_mpt_get_agreement_subscription,
+    mock_mpt_update_agreement_subscription,
+    mock_update_last_sync_date,
+    mocked_agreement_syncer,
+    mpt_scheduled_subscription_factory,
+):
+    mpt_subscription = mpt_scheduled_subscription_factory(auto_renew=True, renewal_quantity="38")
+    mocked_agreement_syncer._agreement = agreement_factory(subscriptions=[mpt_subscription])
+    mocked_agreement_syncer._adobe_subscriptions = [
+        adobe_subscription_factory(
+            subscription_id="86e53d5d5941a299e229a1da8177d3NA",
+            status=AdobeSubscriptionStatus.SCHEDULED.value,
+            autorenewal_enabled=False,
+            current_quantity=0,
+            renewal_quantity=0,
+        )
+    ]
+    mock_mpt_get_agreement_subscription.return_value = mpt_subscription
+    mocked_agreement_syncer._dry_run = True
+
+    with caplog.at_level(logging.INFO):
+        mocked_agreement_syncer.sync(sync_prices=False)  # act
+
+    mock_mpt_update_agreement_subscription.assert_not_called()
+    assert (
+        "Dry run mode: skipping auto-renewal update of scheduled subscription "
+        "SUB-1000-2000-3000 with: autoRenew: False, parameters: "
+        "{'fulfillment': [{'externalId': 'renewalQuantity', 'value': '0'}, "
+        "{'externalId': 'lastSyncDate', 'value': '2025-06-23'}]}"
+    ) in caplog.messages
 
 
 def test_get_processable_agreement_lines_skip_early_renewal_no_change(
@@ -3320,7 +3741,7 @@ def test_get_processable_agreement_lines_skip_early_renewal_no_change(
 
 
 @freeze_time("2025-07-23")
-def test_get_subscriptions_for_update_terminated(
+def test_split_subscriptions_for_sync_terminated(
     mocker,
     mock_mpt_client,
     mock_adobe_client,
@@ -3340,7 +3761,7 @@ def test_get_subscriptions_for_update_terminated(
     mock_mpt_get_template_by_name.return_value = {"id": "TPL-1234", "name": "Expired"}
     mocked_agreement_syncer._adobe_subscriptions = adobe_subscriptions
 
-    mocked_agreement_syncer._get_subscriptions_for_update(agreement_factory())  # act
+    mocked_agreement_syncer._split_subscriptions_for_sync(agreement_factory())  # act
 
     mock_mpt_get_agreement_subscription.assert_called_once_with(
         mock_mpt_client, mock_mpt_get_agreement_subscription.return_value["id"]
@@ -3365,7 +3786,7 @@ def test_get_subscriptions_for_update_terminated(
 
 
 @freeze_time("2025-07-23")
-def test_get_subscriptions_for_update_terminated_with_expired_template(
+def test_split_subscriptions_for_sync_terminated_with_expired_template(
     mocker,
     mock_mpt_client,
     mock_adobe_client,
@@ -3384,7 +3805,7 @@ def test_get_subscriptions_for_update_terminated_with_expired_template(
     ]
     mock_mpt_get_template_by_name.return_value = {"id": "TPL-1234", "name": "Expired"}
 
-    mocked_agreement_syncer._get_subscriptions_for_update(agreement_factory())  # act
+    mocked_agreement_syncer._split_subscriptions_for_sync(agreement_factory())  # act
 
     mock_mpt_get_agreement_subscription.assert_called_once_with(
         mock_mpt_client, mock_mpt_get_agreement_subscription.return_value["id"]
@@ -3409,7 +3830,7 @@ def test_get_subscriptions_for_update_terminated_with_expired_template(
 
 
 @freeze_time("2025-07-23")
-def test_get_subscriptions_for_update_terminated_without_template(
+def test_split_subscriptions_for_sync_terminated_without_template(
     mocker,
     mock_mpt_client,
     mock_adobe_client,
@@ -3428,7 +3849,7 @@ def test_get_subscriptions_for_update_terminated_without_template(
     ]
     mock_mpt_get_template_by_name.side_effect = [{"id": "TPL-1234", "name": "Expired"}, None]
 
-    mocked_agreement_syncer._get_subscriptions_for_update(agreement_factory())  # act
+    mocked_agreement_syncer._split_subscriptions_for_sync(agreement_factory())  # act
 
     mock_mpt_get_agreement_subscription.assert_called_once_with(
         mock_mpt_client, mock_mpt_get_agreement_subscription.return_value["id"]
@@ -3448,7 +3869,7 @@ def test_get_subscriptions_for_update_terminated_without_template(
 
 
 @freeze_time("2025-07-23")
-def test_get_subscriptions_for_update_terminated_with_assigned_template(
+def test_split_subscriptions_for_sync_terminated_with_assigned_template(
     mock_mpt_client,
     mock_adobe_client,
     agreement_factory,
@@ -3471,14 +3892,14 @@ def test_get_subscriptions_for_update_terminated_with_assigned_template(
     agreement["subscriptions"][1]["template"] = {"id": "TPL-1234", "name": "Expired"}
     agreement["subscriptions"] = [agreement["subscriptions"][1]]
 
-    mocked_agreement_syncer._get_subscriptions_for_update(agreement)  # act
+    mocked_agreement_syncer._split_subscriptions_for_sync(agreement)  # act
 
     mock_mpt_get_agreement_subscription.assert_not_called()
     mock_mpt_update_agreement_subscription.assert_not_called()
 
 
 @freeze_time("2025-07-23")
-def test_get_subscriptions_for_update_with_no_lines(
+def test_split_subscriptions_for_sync_with_no_lines(
     mock_mpt_client,
     mock_adobe_client,
     agreement_factory,
@@ -3502,7 +3923,7 @@ def test_get_subscriptions_for_update_with_no_lines(
     agreement["subscriptions"] = [agreement["subscriptions"][0]]
     mock_mpt_get_agreement_subscription.return_value = {"id": "SUB-1000-2000-3000", "lines": []}
 
-    mocked_agreement_syncer._get_subscriptions_for_update(agreement)  # act
+    mocked_agreement_syncer._split_subscriptions_for_sync(agreement)  # act
 
     mock_mpt_get_agreement_subscription.assert_called_once_with(
         mock_mpt_client, "SUB-1000-2000-3000"
