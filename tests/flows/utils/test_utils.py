@@ -9,6 +9,7 @@ from adobe_vipm.flows.utils import (
     get_customer_licenses_discount_level,
     get_offer_id_at_customer_level,
     get_transfer_item_sku_by_subscription,
+    is_adobe_subscription_inactive,
     is_coterm_date_within_order_creation_window,
     is_same_product,
     is_transferring_item_expired,
@@ -434,3 +435,38 @@ def test_strip_country_prefix_from_state(state, country, expected):
     result = strip_country_prefix_from_state(state, country)
 
     assert result == expected
+
+
+@pytest.mark.parametrize(
+    ("subscription_id", "expected"),
+    [
+        ("active-sub-id", False),
+        ("inactive-sub-id", True),
+        ("pending-sub-id", False),
+        ("scheduled-sub-id", False),
+        ("unlisted-sub-id", False),
+        (None, False),
+    ],
+)
+def test_is_adobe_subscription_inactive(adobe_subscription_factory, subscription_id, expected):
+    subscriptions = {
+        "items": [
+            adobe_subscription_factory(
+                subscription_id="inactive-sub-id",
+                status=AdobeSubscriptionStatus.INACTIVE.value,
+            ),
+            adobe_subscription_factory(subscription_id="active-sub-id"),
+            adobe_subscription_factory(
+                subscription_id="pending-sub-id",
+                status=AdobeSubscriptionStatus.PENDING.value,
+            ),
+            adobe_subscription_factory(
+                subscription_id="scheduled-sub-id",
+                status=AdobeSubscriptionStatus.SCHEDULED.value,
+            ),
+        ]
+    }
+
+    result = is_adobe_subscription_inactive(subscriptions, subscription_id)
+
+    assert result is expected

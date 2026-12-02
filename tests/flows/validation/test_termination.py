@@ -8,6 +8,7 @@ from adobe_vipm.flows.fulfillment.shared import (
     ValidateRenewalWindow,
 )
 from adobe_vipm.flows.helpers import SetupContext, Validate3YCCommitment
+from adobe_vipm.flows.pipeline import Cursor
 from adobe_vipm.flows.validation.shared import (
     ValidateDuplicateLines,
     ValidateNoEarlyRenewal,
@@ -68,7 +69,9 @@ def test_validate_downsizes_step_success(
         ret_info_3,
     ]
     mock_adobe_client.get_subscriptions.return_value = {
-        "items": [{"status": "1000", "offerId": sku}]
+        "items": [
+            {"subscriptionId": "6158e1cf0e4414a9b3a06d123969fdNA", "status": "1000", "offerId": sku}
+        ]
     }
     mocked_client = mocker.MagicMock()
     mocked_next_step = mocker.MagicMock()
@@ -112,7 +115,9 @@ def test_validate_downsizes_step_no_returnable_orders(
     mocked_next_step = mocker.MagicMock()
     mock_adobe_client.get_returnable_orders_by_subscription_id.return_value = []
     mock_adobe_client.get_subscriptions.return_value = {
-        "items": [{"status": "1000", "offerId": sku}]
+        "items": [
+            {"subscriptionId": "6158e1cf0e4414a9b3a06d123969fdNA", "status": "1000", "offerId": sku}
+        ]
     }
     context = Context(
         order=order,
@@ -166,7 +171,9 @@ def test_validate_downsizes_step_quantity_mismatch(
         ret_info_2,
     ]
     mock_adobe_client.get_subscriptions.return_value = {
-        "items": [{"status": "1000", "offerId": sku}]
+        "items": [
+            {"subscriptionId": "6158e1cf0e4414a9b3a06d123969fdNA", "status": "1000", "offerId": sku}
+        ]
     }
     mocked_client = mocker.MagicMock()
     mocked_next_step = mocker.MagicMock()
@@ -201,7 +208,9 @@ def test_validate_downsizes_step_inactive_subscription(
     adobe_customer = adobe_customer_factory(coterm_date="2025-10-09")
     sku = order["lines"][0]["item"]["externalIds"]["vendor"]
     mock_adobe_client.get_subscriptions.return_value = {
-        "items": [{"status": "1004", "offerId": sku}]
+        "items": [
+            {"subscriptionId": "6158e1cf0e4414a9b3a06d123969fdNA", "status": "1004", "offerId": sku}
+        ]
     }
     mocked_client = mocker.MagicMock()
     mocked_next_step = mocker.MagicMock()
@@ -253,3 +262,48 @@ def test_validate_termination_order(mocker):
     assert actual_steps == expected_steps
     mocked_context_ctor.assert_called_once_with(order=mocked_order)
     mocked_pipeline_instance.run.assert_called_once_with(mocked_client, mocked_context)
+
+
+@freeze_time("2024-11-09 12:30:00")
+def test_validate_downsizes_step_uses_line_subscription_not_first_same_sku(
+    mocker,
+    mock_adobe_client,
+    mock_mpt_client,
+    order_factory,
+    lines_factory,
+    adobe_customer_factory,
+    adobe_subscription_factory,
+):
+    order = order_factory(lines=lines_factory(quantity=3, old_quantity=7))
+    adobe_customer = adobe_customer_factory(coterm_date="2025-10-09")
+    sku = order["lines"][0]["item"]["externalIds"]["vendor"]
+    mock_adobe_client.get_subscriptions.return_value = {
+        "items": [
+            adobe_subscription_factory(
+                subscription_id="other-deployment-sub-id",
+                offer_id=f"{sku}A",
+                status="1004",
+            ),
+            adobe_subscription_factory(
+                subscription_id="6158e1cf0e4414a9b3a06d123969fdNA",
+                offer_id=f"{sku}A",
+            ),
+        ]
+    }
+    mock_adobe_client.get_returnable_orders_by_subscription_id.return_value = []
+    mocked_next_step = mocker.create_autospec(Cursor([], None))
+    context = Context(
+        order=order,
+        authorization_id=order["authorization"]["id"],
+        downsize_lines=order["lines"],
+        adobe_customer_id=adobe_customer["customerId"],
+        adobe_customer=adobe_customer,
+    )
+
+    ValidateDownsizes()(mock_mpt_client, context, mocked_next_step)  # act
+
+    assert (
+        context.validation_succeeded,
+        context.order["error"],
+        mocked_next_step.called,
+    ) == (False, ERR_INVALID_TERMINATION_ORDER_QUANTITY.to_dict(), False)
