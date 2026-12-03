@@ -56,6 +56,9 @@ from adobe_vipm.utils import get_3yc_commitment, get_partial_sku
 
 logger = logging.getLogger(__name__)
 
+type SubscriptionsForUpdate = list[tuple[dict, dict, str]]
+type ScheduledSubscriptions = list[tuple[dict, dict]]
+
 
 class AgreementSyncer:  # noqa: WPS214
     """
@@ -131,16 +134,7 @@ class AgreementSyncer:  # noqa: WPS214
                 self._adobe_subscriptions,
             ).sync(dry_run=self._dry_run)
 
-            subscriptions_for_update = self._get_subscriptions_for_update(self._agreement)
-            if subscriptions_for_update:
-                SubscriptionSyncer(
-                    self._mpt_client,
-                    self._agreement,
-                    self._adobe_customer,
-                    self._adobe_subscriptions,
-                    subscriptions_for_update,
-                    dry_run=self._dry_run,
-                ).sync(sync_prices=sync_prices)
+            self._sync_subscriptions(self._agreement, sync_prices=sync_prices)
 
             self._update_agreement_line_prices(self._agreement, self._currency, self.product_id)
 
@@ -769,23 +763,74 @@ class AgreementSyncer:  # noqa: WPS214
 
         return agreement_lines
 
+    def _sync_subscriptions(self, agreement: dict, *, sync_prices: bool) -> None:
+        subscriptions_for_update, scheduled_subscriptions = self._split_subscriptions_for_sync(
+            agreement
+        )
+        if not subscriptions_for_update and not scheduled_subscriptions:
+            return
+
+        subscription_syncer = SubscriptionSyncer(
+            self._mpt_client,
+            agreement,
+            self._adobe_customer,
+            self._adobe_subscriptions,
+            subscriptions_for_update,
+            dry_run=self._dry_run,
+        )
+        subscription_syncer.sync_scheduled(scheduled_subscriptions)
+        if subscriptions_for_update:
+            subscription_syncer.sync(sync_prices=sync_prices)
+
+    def _update_ended_subscription_template(self, subscription: dict) -> None:
+        if self._is_subscription_template_final(subscription):
+            return
+
+        template_name = (
+            TEMPLATE_SUBSCRIPTION_EXPIRED
+            if subscription["status"] == SubscriptionStatus.EXPIRED
+            else TEMPLATE_SUBSCRIPTION_TERMINATION
+        )
+        self._update_subscription_template(subscription, template_name)
+
+    def _terminate_inactive_subscription(self, mpt_subscription: dict) -> None:
+        self._update_subscription_template(mpt_subscription, TEMPLATE_SUBSCRIPTION_EXPIRED)
+        if self._dry_run:
+            logger.info(
+                "Dry run mode: skipping terminate subscription from agreement %s",
+                self.agreement_id,
+            )
+            return
+
+        mpt.terminate_subscription(
+            self._mpt_client,
+            mpt_subscription["id"],
+            f"Adobe subscription status {AdobeSubscriptionStatus.INACTIVE}.",
+        )
+
     # REFACTOR: get method must not update subscriptions in mpt or terminate a subscription
-    def _get_subscriptions_for_update(self, agreement: dict) -> list[tuple[dict, dict, str]]:  # noqa: C901
+    def _split_subscriptions_for_sync(  # noqa: C901
+        self, agreement: dict
+    ) -> tuple[SubscriptionsForUpdate, ScheduledSubscriptions]:
+        """
+        Split the agreement's subscriptions into full-sync and scheduled ones.
+
+        Args:
+            agreement: MPT agreement.
+
+        Returns:
+            The (mpt subscription, adobe subscription, sku) triples for the full sync, and the
+            (mpt subscription, adobe subscription) pairs of scheduled (1009) Adobe subscriptions.
+        """
         logger.info("Getting subscriptions for update for agreement %s", agreement["id"])
         for_update = []
+        scheduled = []
         for subscription in agreement["subscriptions"]:
             if subscription["status"] in {
                 SubscriptionStatus.TERMINATED,
                 SubscriptionStatus.EXPIRED,
             }:
-                if not self._is_subscription_template_final(subscription):
-                    template_name = (
-                        TEMPLATE_SUBSCRIPTION_EXPIRED
-                        if subscription["status"] == SubscriptionStatus.EXPIRED
-                        else TEMPLATE_SUBSCRIPTION_TERMINATION
-                    )
-                    self._update_subscription_template(subscription, template_name)
-
+                self._update_ended_subscription_template(subscription)
                 continue
 
             mpt_subscription = mpt.get_agreement_subscription(self._mpt_client, subscription["id"])
@@ -811,18 +856,7 @@ class AgreementSyncer:  # noqa: WPS214
 
             if adobe_subscription["status"] == AdobeSubscriptionStatus.INACTIVE:
                 logger.info("Processing terminated Adobe subscription %s.", adobe_subscription_id)
-                self._update_subscription_template(mpt_subscription, TEMPLATE_SUBSCRIPTION_EXPIRED)
-                if self._dry_run:
-                    logger.info(
-                        "Dry run mode: skipping terminate subscription from agreement %s",
-                        self.agreement_id,
-                    )
-                else:
-                    mpt.terminate_subscription(
-                        self._mpt_client,
-                        mpt_subscription["id"],
-                        f"Adobe subscription status {AdobeSubscriptionStatus.INACTIVE}.",
-                    )
+                self._terminate_inactive_subscription(mpt_subscription)
                 continue
 
             if adobe_subscription["status"] == AdobeSubscriptionStatus.SCHEDULED:
@@ -830,9 +864,10 @@ class AgreementSyncer:  # noqa: WPS214
                 # currentQuantity 0), so it must not feed quantity/price updates until
                 # it activates at the anniversary.
                 logger.info(
-                    "Skipping scheduled Adobe subscription %s until it activates.",
+                    "Skipping full sync of scheduled Adobe subscription %s until it activates.",
                     adobe_subscription_id,
                 )
+                scheduled.append((mpt_subscription, adobe_subscription))
                 continue
 
             for_update.append((
@@ -841,7 +876,7 @@ class AgreementSyncer:  # noqa: WPS214
                 flows_utils.get_sku_with_discount_level(actual_sku, self._adobe_customer),
             ))
 
-        return for_update
+        return for_update, scheduled
 
     def _is_subscription_template_final(self, subscription: dict) -> bool:
         template_name = subscription.get("template", {}).get("name")
@@ -1053,16 +1088,7 @@ class AgreementSyncer:  # noqa: WPS214
             return
 
         for deployment_agreement in deployment_agreements:
-            subscriptions_for_update = self._get_subscriptions_for_update(deployment_agreement)
-            if subscriptions_for_update:
-                SubscriptionSyncer(
-                    self._mpt_client,
-                    deployment_agreement,
-                    self._adobe_customer,
-                    self._adobe_subscriptions,
-                    subscriptions_for_update,
-                    dry_run=self._dry_run,
-                ).sync(sync_prices=sync_prices)
+            self._sync_subscriptions(deployment_agreement, sync_prices=sync_prices)
 
             self._update_agreement_bussiness_parameters(deployment_agreement)
 
