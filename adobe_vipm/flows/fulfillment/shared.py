@@ -6,6 +6,7 @@ import logging
 from collections import Counter
 
 from django.conf import settings
+from mpt_extension_sdk.mpt_http.base import MPTClient
 from mpt_extension_sdk.mpt_http.mpt import (
     complete_order,
     create_order_asset,
@@ -25,6 +26,7 @@ from mpt_extension_sdk.mpt_http.mpt import (
     update_subscription,
 )
 from mpt_extension_sdk.mpt_http.wrap_http_error import MPTError as SDKMPTError
+from requests.exceptions import RequestException
 
 from adobe_vipm.adobe.client import get_adobe_client
 from adobe_vipm.adobe.constants import (
@@ -120,6 +122,8 @@ from adobe_vipm.utils import get_3yc_commitment, get_partial_sku
 
 logger = logging.getLogger(__name__)
 
+MPT_REQUEST_ERRORS = (SDKMPTError, RequestException)
+
 
 def save_adobe_order_id_and_customer_data(client, order, order_id, customer):
     """
@@ -204,17 +208,19 @@ def save_adobe_order_id(client, order, order_id):
     return order
 
 
-def switch_order_to_failed(mpt_client, order, error):
+def mark_order_as_failed(mpt_client: MPTClient, order: dict, error: dict) -> dict:
     """
     Marks an MPT order as failed by resetting due date and updating its status.
 
+    The agreement is not synchronized, see `switch_order_to_failed`.
+
     Args:
-        mpt_client (MPTClient): An instance of the Marketplace platform client.
-        order (dict): The MPT order to be marked as failed.
-        error (dict): Additional notes or context related to the failure.
+        mpt_client: An instance of the Marketplace platform client.
+        order: The MPT order to be marked as failed.
+        error: Additional notes or context related to the failure.
 
     Returns:
-        dict: The updated order with the appropriate status and notes.
+        The updated order with the appropriate status and notes.
     """
     order = reset_due_date(order)
     agreement = order["agreement"]
@@ -225,9 +231,26 @@ def switch_order_to_failed(mpt_client, order, error):
         parameters=order["parameters"],
     )
     order["agreement"] = agreement
+    return order
+
+
+def switch_order_to_failed(mpt_client: MPTClient, order: dict, error: dict) -> dict:
+    """
+    Marks an MPT order as failed and synchronizes its agreement.
+
+    Args:
+        mpt_client: An instance of the Marketplace platform client.
+        order: The MPT order to be marked as failed.
+        error: Additional notes or context related to the failure.
+
+    Returns:
+        The updated order with the appropriate status and notes.
+    """
+    agreement_id = order["agreement"]["id"]
+    order = mark_order_as_failed(mpt_client, order, error)
     adobe_client = get_adobe_client()
     sync_agreements_by_agreement_ids(
-        mpt_client, adobe_client, [agreement["id"]], dry_run=False, sync_prices=False
+        mpt_client, adobe_client, [agreement_id], dry_run=False, sync_prices=False
     )
     return order
 
@@ -925,40 +948,113 @@ class SetOrUpdateCotermDate(Step):
         logger.info("%s: Updated parameters: %s", context, params_str)
 
 
+def get_processing_template(client, context: Context, template_name: str) -> dict | None:
+    """
+    Get the processing template with the given name, or the default processing template.
+
+    Args:
+        client: MPT API client.
+        context: Step context.
+        template_name: Name of the template to look up.
+
+    Returns:
+        The named template, the product's default processing template when the named
+        one does not exist, or None when the product has no processing template.
+    """
+    return get_product_template_or_default(
+        client,
+        context.order["agreement"]["product"]["id"],
+        MPT_ORDER_STATUS_PROCESSING,
+        template_name,
+    )
+
+
+def get_named_processing_template(client, context: Context, template_name: str) -> dict | None:
+    """
+    Get the processing template with the given name, without the default fallback.
+
+    Args:
+        client: MPT API client.
+        context: Step context.
+        template_name: Name of the template to look up.
+
+    Returns:
+        The named template, or None when the product has no template with that name.
+    """
+    template = get_processing_template(client, context, template_name)
+    if template and template.get("name") == template_name:
+        return template
+    return None
+
+
+def get_order_template_id(order: dict) -> str | None:
+    """
+    Get the id of the template the order is on.
+
+    Args:
+        order: MPT order.
+
+    Returns:
+        The template id, or None when the order has no template.
+    """
+    return (order.get("template") or {}).get("id")
+
+
+def apply_processing_template(client, context: Context, template: dict) -> None:
+    """
+    Set the template on the order unless the order is already on it.
+
+    Args:
+        client: MPT API client.
+        context: Step context.
+        template: Template to set.
+    """
+    if template["id"] == get_order_template_id(context.order):
+        return
+    update_order(client, context.order_id, template=template)
+    context.order = set_template(context.order, template)
+    logger.info(
+        "%s: processing template set to %s (%s)", context, template.get("name"), template["id"]
+    )
+
+
 class StartOrderProcessing(Step):
     """
     Set the template for the processing status.
 
-    Or the delayed one if the processing is delayed due to the renewal window open.
+    The template is left untouched when the order is on the template to keep.
     """
 
-    def __init__(self, template_name):
+    def __init__(self, template_name: str, template_to_keep: str | None = None):
         self.template_name = template_name
+        self.template_to_keep = template_to_keep
 
     def __call__(self, client, context, next_step):
         """Set the template for the processing status."""
-        product_id = context.order["agreement"]["product"]["id"]
-        template = get_product_template_or_default(
-            client, product_id, MPT_ORDER_STATUS_PROCESSING, self.template_name
-        )
+        template = get_processing_template(client, context, self.template_name)
         if not template:
             logger.warning(
-                "%s: Template %s not found for product %s", context, self.template_name, product_id
-            )
-
-        current_template_id = context.order.get("template", {}).get("id")
-        if template and template["id"] != current_template_id:
-            context.order = set_template(context.order, template)
-            update_order(client, context.order_id, template=context.order["template"])
-            logger.info(
-                "%s: processing template set to %s (%s)",
+                "%s: Template %s not found for product %s",
                 context,
                 self.template_name,
-                template["id"],
+                context.order["agreement"]["product"]["id"],
             )
-            logger.info("%s: processing template is ok, continue", context)
+        elif self._keeps_current_template(client, context, template):
+            logger.info("%s: processing template %s is kept", context, self.template_to_keep)
+        else:
+            apply_processing_template(client, context, template)
 
         next_step(client, context)
+
+    def _keeps_current_template(self, client, context, template: dict) -> bool:
+        current_template_id = get_order_template_id(context.order)
+        if not self.template_to_keep or not current_template_id:
+            return False
+        if template["id"] == current_template_id:
+            return False
+
+        template_to_keep = get_named_processing_template(client, context, self.template_to_keep)
+        return bool(template_to_keep) and template_to_keep["id"] == current_template_id
 
 
 class ValidateRenewalWindow(Step):

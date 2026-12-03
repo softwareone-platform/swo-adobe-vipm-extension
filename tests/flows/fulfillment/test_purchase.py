@@ -1,6 +1,19 @@
-import pytest
+import datetime as dt
+import json
+import logging
+from urllib.parse import urljoin
 
-from adobe_vipm.adobe.constants import AdobeErrorCode
+import pytest
+import requests
+from freezegun import freeze_time
+
+from adobe_vipm.adobe.constants import (
+    ORDER_TYPE_NEW,
+    ORDER_TYPE_PREVIEW,
+    AdobeCustomerStatus,
+    AdobeErrorCode,
+    AdobeOrderStatus,
+)
 from adobe_vipm.adobe.errors import AdobeAPIError
 from adobe_vipm.flows.constants import (
     ERR_3YC_NO_MINIMUMS,
@@ -9,16 +22,20 @@ from adobe_vipm.flows.constants import (
     ERR_ADOBE_ADDRESS,
     ERR_ADOBE_COMPANY_NAME,
     ERR_ADOBE_CONTACT,
+    ERR_DUE_DATE_REACHED,
     ERR_VIPM_UNHANDLED_EXCEPTION,
     MARKET_SEGMENT_COMMERCIAL,
     TEMPLATE_EDUCATION_QUERY_SUBSEGMENT,
     TEMPLATE_NAME_PURCHASE,
+    TEMPLATE_NAME_SCREENING,
     Param,
 )
 from adobe_vipm.flows.context import Context
 from adobe_vipm.flows.fulfillment.purchase import (
+    CheckAccountStatus,
     CreateCustomer,
     RefreshCustomer,
+    RollScreeningDueDate,
     ValidateEducationSubSegments,
     ValidateGovernmentLGA,
     fulfill_purchase_order,
@@ -46,11 +63,80 @@ from adobe_vipm.flows.helpers import (
     UpdatePrices,
     Validate3YCCommitment,
 )
+from adobe_vipm.flows.pipeline import Pipeline
 from adobe_vipm.flows.utils import (
     get_adobe_customer_id,
+    get_due_date,
     get_fulfillment_parameter,
     get_ordering_parameter,
 )
+from adobe_vipm.notifications import FactsSection
+
+
+@pytest.fixture
+def adobe_http_client(mocker, adobe_client_factory):
+    adobe_client, _, _ = adobe_client_factory()
+    for module in ("purchase", "shared"):
+        mocker.patch(
+            f"adobe_vipm.flows.fulfillment.{module}.get_adobe_client",
+            autospec=True,
+            return_value=adobe_client,
+        )
+    return adobe_client
+
+
+@pytest.fixture
+def processing_template_url_factory():
+    def factory(template_name):
+        rql_filter = (
+            f"and(eq(type,'OrderProcessing'),or(eq(default,'true'),eq(name,'{template_name}')))"
+        )
+        return (
+            "https://localhost/public/v1/catalog/products/PRD-1111-1111/templates"
+            f"?{rql_filter}&order=default&limit=1"
+        )
+
+    return factory
+
+
+@pytest.fixture
+def processing_template_response_factory(requests_mocker, processing_template_url_factory):
+    def factory(template_name, templates):
+        def match_template_name(request):
+            return f"eq(name,'{template_name}')" in request.url, "template name does not match"
+
+        return requests_mocker.get(
+            processing_template_url_factory(template_name),
+            json={"data": templates},
+            match=[match_template_name],
+        )
+
+    return factory
+
+
+@pytest.fixture
+def screening_template():
+    return {"id": "TPL-9999", "name": TEMPLATE_NAME_SCREENING}
+
+
+@pytest.fixture
+def purchase_template():
+    return {"id": "TPL-1234", "name": TEMPLATE_NAME_PURCHASE}
+
+
+@pytest.fixture
+def purchase_context(mock_order, adobe_authorizations_file):
+    authorization = adobe_authorizations_file["authorizations"][0]
+    return Context(
+        order=mock_order,
+        order_id=mock_order["id"],
+        product_id="PRD-1111-1111",
+        agreement_id=mock_order["agreement"]["id"],
+        authorization_id=authorization["authorization_uk"],
+        seller_id=authorization["resellers"][0]["seller_id"],
+        market_segment="COM",
+        new_lines=mock_order["lines"],
+    )
 
 
 def test_refresh_customer_step(mocker, mock_adobe_client, mock_order):
@@ -555,6 +641,967 @@ def test_create_customer_step_handle_error_invalid_fields(
     mocked_switch_to_query.assert_called_once_with(mock_mpt_client, context.order)
 
 
+@pytest.mark.parametrize(
+    "status",
+    [AdobeCustomerStatus.ACTIVE, AdobeCustomerStatus.INACTIVE],
+)
+def test_check_account_status_step_continues(
+    status,
+    requests_mocker,
+    mock_adobe_client,
+    mpt_client,
+    mock_next_step,
+    order_factory,
+    adobe_customer_factory,
+    processing_template_url_factory,
+    processing_template_response_factory,
+    screening_template,
+    purchase_template,
+):
+    processing_template_response_factory(TEMPLATE_NAME_SCREENING, [screening_template])
+    order = order_factory(template=purchase_template)
+    context = Context(
+        order=order,
+        order_id=order["id"],
+        adobe_customer_id="a-client-id",
+        adobe_customer={**adobe_customer_factory(), "status": status.value},
+    )
+    step = CheckAccountStatus()
+
+    step(mpt_client, context, mock_next_step)  # act
+
+    mock_next_step.assert_called_once_with(mpt_client, context)
+    assert context.order == order
+    assert [(call.request.method, call.request.url) for call in requests_mocker.calls] == [
+        ("GET", processing_template_url_factory(TEMPLATE_NAME_SCREENING)),
+    ]
+    assert mock_adobe_client.mock_calls == []
+
+
+@pytest.mark.parametrize("product_templates", [[{"id": "TPL-0000", "name": "Default"}], []])
+def test_check_account_status_step_continues_when_screening_template_missing(
+    product_templates,
+    requests_mocker,
+    mpt_client,
+    mock_next_step,
+    order_factory,
+    adobe_customer_factory,
+    processing_template_url_factory,
+    processing_template_response_factory,
+):
+    processing_template_response_factory(TEMPLATE_NAME_SCREENING, product_templates)
+    order = order_factory(template={"id": "TPL-0000", "name": "Default"})
+    context = Context(
+        order=order,
+        order_id=order["id"],
+        adobe_customer_id="a-client-id",
+        adobe_customer={**adobe_customer_factory(), "status": AdobeCustomerStatus.ACTIVE.value},
+    )
+    step = CheckAccountStatus()
+
+    step(mpt_client, context, mock_next_step)  # act
+
+    mock_next_step.assert_called_once_with(mpt_client, context)
+    assert context.order == order
+    assert [(call.request.method, call.request.url) for call in requests_mocker.calls] == [
+        ("GET", processing_template_url_factory(TEMPLATE_NAME_SCREENING)),
+    ]
+
+
+def test_check_account_status_step_restores_purchase_template(
+    requests_mocker,
+    mpt_client,
+    mock_next_step,
+    order_factory,
+    adobe_customer_factory,
+    processing_template_url_factory,
+    processing_template_response_factory,
+    screening_template,
+    purchase_template,
+):
+    processing_template_response_factory(TEMPLATE_NAME_SCREENING, [screening_template])
+    processing_template_response_factory(TEMPLATE_NAME_PURCHASE, [purchase_template])
+    order = order_factory(template={"id": screening_template["id"]})
+    order_url = f"https://localhost/public/v1/commerce/orders/{order['id']}"
+    mocked_update_order = requests_mocker.put(order_url, json={})
+    context = Context(
+        order=order,
+        order_id=order["id"],
+        adobe_customer_id="a-client-id",
+        adobe_customer={**adobe_customer_factory(), "status": AdobeCustomerStatus.ACTIVE.value},
+    )
+    step = CheckAccountStatus()
+
+    step(mpt_client, context, mock_next_step)  # act
+
+    mock_next_step.assert_called_once_with(mpt_client, context)
+    assert context.order["template"] == purchase_template
+    assert [(call.request.method, call.request.url) for call in requests_mocker.calls] == [
+        ("GET", processing_template_url_factory(TEMPLATE_NAME_SCREENING)),
+        ("GET", processing_template_url_factory(TEMPLATE_NAME_PURCHASE)),
+        ("PUT", order_url),
+    ]
+    assert json.loads(mocked_update_order.calls[0].request.body) == {"template": purchase_template}
+
+
+@pytest.mark.parametrize(
+    "lookup_error_response",
+    [
+        pytest.param(
+            {"status": 500, "json": {"status": 500, "title": "Internal Server Error"}},
+            id="http_500",
+        ),
+        pytest.param({"body": requests.ConnectionError("connection reset")}, id="connection_error"),
+    ],
+)
+def test_check_account_status_step_continues_when_template_lookup_fails(
+    lookup_error_response,
+    caplog,
+    requests_mocker,
+    mpt_client,
+    mock_next_step,
+    order_factory,
+    adobe_customer_factory,
+    processing_template_url_factory,
+    screening_template,
+):
+    requests_mocker.get(
+        processing_template_url_factory(TEMPLATE_NAME_SCREENING), **lookup_error_response
+    )
+    order = order_factory(template=screening_template)
+    context = Context(
+        order=order,
+        order_id=order["id"],
+        adobe_customer_id="a-client-id",
+        adobe_customer={**adobe_customer_factory(), "status": AdobeCustomerStatus.ACTIVE.value},
+    )
+    step = CheckAccountStatus()
+
+    step(mpt_client, context, mock_next_step)  # act
+
+    mock_next_step.assert_called_once_with(mpt_client, context)
+    assert context.order == order
+    assert "failed to restore the Purchase template" in caplog.text
+
+
+def test_check_account_status_step_continues_when_template_update_fails(
+    caplog,
+    requests_mocker,
+    mpt_client,
+    mock_next_step,
+    order_factory,
+    adobe_customer_factory,
+    processing_template_response_factory,
+    screening_template,
+    purchase_template,
+):
+    processing_template_response_factory(TEMPLATE_NAME_SCREENING, [screening_template])
+    processing_template_response_factory(TEMPLATE_NAME_PURCHASE, [purchase_template])
+    order = order_factory(template=screening_template)
+    requests_mocker.put(
+        f"https://localhost/public/v1/commerce/orders/{order['id']}",
+        status=500,
+        json={"status": 500, "title": "Internal Server Error"},
+    )
+    context = Context(
+        order=order,
+        order_id=order["id"],
+        adobe_customer_id="a-client-id",
+        adobe_customer={**adobe_customer_factory(), "status": AdobeCustomerStatus.ACTIVE.value},
+    )
+    step = CheckAccountStatus()
+
+    step(mpt_client, context, mock_next_step)  # act
+
+    mock_next_step.assert_called_once_with(mpt_client, context)
+    assert context.order["template"] == screening_template
+    assert "failed to restore the Purchase template" in caplog.text
+
+
+def test_check_account_status_step_restores_default_template_when_purchase_template_missing(
+    caplog,
+    requests_mocker,
+    mpt_client,
+    mock_next_step,
+    order_factory,
+    adobe_customer_factory,
+    processing_template_url_factory,
+    processing_template_response_factory,
+    screening_template,
+):
+    default_template = {"id": "TPL-0000", "name": "Default"}
+    processing_template_response_factory(TEMPLATE_NAME_SCREENING, [screening_template])
+    processing_template_response_factory(TEMPLATE_NAME_PURCHASE, [default_template])
+    order = order_factory(template=screening_template)
+    order_url = f"https://localhost/public/v1/commerce/orders/{order['id']}"
+    mocked_update_order = requests_mocker.put(order_url, json={})
+    context = Context(
+        order=order,
+        order_id=order["id"],
+        adobe_customer_id="a-client-id",
+        adobe_customer={**adobe_customer_factory(), "status": AdobeCustomerStatus.ACTIVE.value},
+    )
+    step = CheckAccountStatus()
+
+    with caplog.at_level("WARNING"):
+        step(mpt_client, context, mock_next_step)  # act
+
+    mock_next_step.assert_called_once_with(mpt_client, context)
+    assert context.order["template"] == default_template
+    assert json.loads(mocked_update_order.calls[0].request.body) == {"template": default_template}
+    assert "template Purchase not found for product PRD-1111-1111" in caplog.text
+
+
+def test_check_account_status_step_keeps_template_when_no_processing_template(
+    caplog,
+    requests_mocker,
+    mpt_client,
+    mock_next_step,
+    order_factory,
+    adobe_customer_factory,
+    processing_template_url_factory,
+    processing_template_response_factory,
+    screening_template,
+):
+    processing_template_response_factory(TEMPLATE_NAME_SCREENING, [screening_template])
+    processing_template_response_factory(TEMPLATE_NAME_PURCHASE, [])
+    order = order_factory(template=screening_template)
+    context = Context(
+        order=order,
+        order_id=order["id"],
+        adobe_customer_id="a-client-id",
+        adobe_customer={**adobe_customer_factory(), "status": AdobeCustomerStatus.ACTIVE.value},
+    )
+    step = CheckAccountStatus()
+
+    with caplog.at_level("WARNING"):
+        step(mpt_client, context, mock_next_step)  # act
+
+    mock_next_step.assert_called_once_with(mpt_client, context)
+    assert context.order == order
+    assert [(call.request.method, call.request.url) for call in requests_mocker.calls] == [
+        ("GET", processing_template_url_factory(TEMPLATE_NAME_SCREENING)),
+        ("GET", processing_template_url_factory(TEMPLATE_NAME_PURCHASE)),
+    ]
+    assert "no processing template found for product PRD-1111-1111" in caplog.text
+
+
+@pytest.mark.parametrize("order_template", [{"id": "TPL-1234"}, None])
+def test_check_account_status_step_screening_sets_template(
+    order_template,
+    requests_mocker,
+    mock_adobe_client,
+    mpt_client,
+    mock_next_step,
+    order_factory,
+    adobe_customer_factory,
+    processing_template_url_factory,
+    processing_template_response_factory,
+    screening_template,
+):
+    processing_template_response_factory(TEMPLATE_NAME_SCREENING, [screening_template])
+    order = order_factory(template=order_template)
+    order_url = f"https://localhost/public/v1/commerce/orders/{order['id']}"
+    mocked_update_order = requests_mocker.put(order_url, json={})
+    context = Context(
+        order=order,
+        order_id=order["id"],
+        adobe_customer_id="a-client-id",
+        adobe_customer={
+            **adobe_customer_factory(),
+            "status": AdobeCustomerStatus.SCREENING.value,
+        },
+    )
+    step = CheckAccountStatus()
+
+    step(mpt_client, context, mock_next_step)  # act
+
+    mock_next_step.assert_not_called()
+    assert context.order["template"] == screening_template
+    assert [(call.request.method, call.request.url) for call in requests_mocker.calls] == [
+        ("GET", processing_template_url_factory(TEMPLATE_NAME_SCREENING)),
+        ("PUT", order_url),
+    ]
+    assert json.loads(mocked_update_order.calls[0].request.body) == {"template": screening_template}
+    assert mock_adobe_client.mock_calls == []
+
+
+def test_check_account_status_step_screening_template_already_set(
+    requests_mocker,
+    mpt_client,
+    mock_next_step,
+    order_factory,
+    adobe_customer_factory,
+    processing_template_url_factory,
+    processing_template_response_factory,
+    screening_template,
+):
+    processing_template_response_factory(TEMPLATE_NAME_SCREENING, [screening_template])
+    order = order_factory(template={"id": screening_template["id"]})
+    context = Context(
+        order=order,
+        order_id=order["id"],
+        adobe_customer_id="a-client-id",
+        adobe_customer={
+            **adobe_customer_factory(),
+            "status": AdobeCustomerStatus.SCREENING.value,
+        },
+    )
+    step = CheckAccountStatus()
+
+    step(mpt_client, context, mock_next_step)  # act
+
+    mock_next_step.assert_not_called()
+    assert context.order == order
+    assert [(call.request.method, call.request.url) for call in requests_mocker.calls] == [
+        ("GET", processing_template_url_factory(TEMPLATE_NAME_SCREENING)),
+    ]
+
+
+@pytest.mark.parametrize("product_templates", [[{"id": "TPL-0000", "name": "Default"}], []])
+def test_check_account_status_step_screening_template_missing(
+    product_templates,
+    caplog,
+    requests_mocker,
+    mpt_client,
+    mock_next_step,
+    order_factory,
+    adobe_customer_factory,
+    processing_template_url_factory,
+    processing_template_response_factory,
+    purchase_template,
+):
+    processing_template_response_factory(TEMPLATE_NAME_SCREENING, product_templates)
+    order = order_factory(template=purchase_template)
+    context = Context(
+        order=order,
+        order_id=order["id"],
+        adobe_customer_id="a-client-id",
+        adobe_customer={
+            **adobe_customer_factory(),
+            "status": AdobeCustomerStatus.SCREENING.value,
+        },
+    )
+    step = CheckAccountStatus()
+
+    with caplog.at_level("WARNING"):
+        step(mpt_client, context, mock_next_step)  # act
+
+    mock_next_step.assert_not_called()
+    assert context.order == order
+    assert [(call.request.method, call.request.url) for call in requests_mocker.calls] == [
+        ("GET", processing_template_url_factory(TEMPLATE_NAME_SCREENING)),
+    ]
+    assert "template Screening not found for product PRD-1111-1111" in caplog.text
+
+
+@pytest.mark.parametrize(
+    "lookup_error_response",
+    [
+        pytest.param(
+            {"status": 500, "json": {"status": 500, "title": "Internal Server Error"}},
+            id="http_500",
+        ),
+        pytest.param({"body": requests.ConnectionError("connection reset")}, id="connection_error"),
+    ],
+)
+def test_check_account_status_step_screening_waits_when_template_lookup_fails(
+    lookup_error_response,
+    caplog,
+    requests_mocker,
+    mpt_client,
+    mock_next_step,
+    order_factory,
+    adobe_customer_factory,
+    processing_template_url_factory,
+    purchase_template,
+):
+    requests_mocker.get(
+        processing_template_url_factory(TEMPLATE_NAME_SCREENING), **lookup_error_response
+    )
+    order = order_factory(template=purchase_template)
+    context = Context(
+        order=order,
+        order_id=order["id"],
+        adobe_customer_id="a-client-id",
+        adobe_customer={
+            **adobe_customer_factory(),
+            "status": AdobeCustomerStatus.SCREENING.value,
+        },
+    )
+    step = CheckAccountStatus()
+
+    step(mpt_client, context, mock_next_step)  # act
+
+    mock_next_step.assert_not_called()
+    assert context.order == order
+    assert "failed to set the Screening template" in caplog.text
+
+
+def test_check_account_status_step_pending(
+    mocker, mock_adobe_client, mock_mpt_client, mock_next_step, mock_order, adobe_customer_factory
+):
+    mocked_update_order = mocker.patch(
+        "adobe_vipm.flows.fulfillment.purchase.update_order", autospec=True
+    )
+    context = Context(
+        order=mock_order,
+        adobe_customer_id="a-client-id",
+        adobe_customer={
+            **adobe_customer_factory(),
+            "status": AdobeCustomerStatus.PENDING.value,
+        },
+    )
+    step = CheckAccountStatus()
+
+    step(mock_mpt_client, context, mock_next_step)  # act
+
+    mock_next_step.assert_not_called()
+    mocked_update_order.assert_not_called()
+    assert context.order == mock_order
+    assert mock_mpt_client.mock_calls == []
+    assert mock_adobe_client.mock_calls == []
+
+
+@pytest.fixture
+def mock_mark_order_as_failed(mocker):
+    return mocker.patch("adobe_vipm.flows.fulfillment.purchase.mark_order_as_failed", autospec=True)
+
+
+@pytest.fixture
+def mock_purchase_send_error(mocker):
+    return mocker.patch("adobe_vipm.flows.fulfillment.purchase.send_error", autospec=True)
+
+
+@pytest.fixture
+def compliance_block_context(mock_order, adobe_customer_factory):
+    return Context(
+        order=mock_order,
+        order_id=mock_order["id"],
+        agreement_id=mock_order["agreement"]["id"],
+        adobe_customer_id="a-client-id",
+        adobe_customer={
+            **adobe_customer_factory(),
+            "status": AdobeCustomerStatus.COMPLIANCE_BLOCK.value,
+        },
+    )
+
+
+def test_check_account_status_step_compliance_block(
+    caplog,
+    mock_mpt_client,
+    mock_next_step,
+    mock_order,
+    mock_mark_order_as_failed,
+    mock_purchase_send_error,
+    compliance_block_context,
+):
+    caplog.set_level(logging.ERROR, logger="adobe_vipm.flows.fulfillment.purchase")
+    step = CheckAccountStatus()
+
+    step(mock_mpt_client, compliance_block_context, mock_next_step)  # act
+
+    mock_next_step.assert_not_called()
+    mock_mark_order_as_failed.assert_called_once_with(
+        mock_mpt_client,
+        mock_order,
+        {
+            "id": "VIPM0060",
+            "message": (
+                "Account creation failed during screening as part of Adobe's ongoing trade "
+                "compliance program. Please contact your SoftwareOne representative."
+            ),
+        },
+    )
+    assert caplog.messages == [
+        (
+            f"{compliance_block_context}: Adobe customer a-client-id is in compliance block, "
+            f"order {mock_order['id']} of agreement {mock_order['agreement']['id']} failed"
+        ),
+    ]
+    mock_purchase_send_error.assert_called_once_with(
+        "Adobe account compliance block",
+        f"The order **{mock_order['id']}** has been failed because Adobe blocked the new "
+        "customer account **a-client-id** during its trade compliance screening.",
+        facts=FactsSection(
+            "Blocked account",
+            {
+                "Order": mock_order["id"],
+                "Agreement": mock_order["agreement"]["id"],
+                "Adobe customer": "a-client-id",
+            },
+        ),
+    )
+
+
+def test_check_account_status_step_compliance_block_fail_order_error(
+    caplog,
+    mock_mpt_client,
+    mock_next_step,
+    mock_mark_order_as_failed,
+    mock_purchase_send_error,
+    compliance_block_context,
+):
+    caplog.set_level(logging.ERROR, logger="adobe_vipm.flows.fulfillment.purchase")
+    mock_mark_order_as_failed.side_effect = RuntimeError("update failed")
+    step = CheckAccountStatus()
+
+    with pytest.raises(RuntimeError, match="update failed"):
+        step(mock_mpt_client, compliance_block_context, mock_next_step)
+
+    mock_purchase_send_error.assert_not_called()
+    assert caplog.messages == []
+
+
+@freeze_time("2025-01-05")
+@pytest.mark.parametrize("due_date", [None, "2025-01-04", "2025-01-10", "2025-02-03"])
+def test_roll_screening_due_date_step(
+    due_date,
+    requests_mocker,
+    mpt_client,
+    mock_adobe_client,
+    mock_next_step,
+    order_factory,
+    fulfillment_parameters_factory,
+    adobe_customer_factory,
+):
+    order = order_factory(fulfillment_parameters=fulfillment_parameters_factory(due_date=due_date))
+    order_url = f"https://localhost/public/v1/commerce/orders/{order['id']}"
+    requests_mocker.put(order_url, json={})
+    context = Context(
+        order=order,
+        order_id=order["id"],
+        adobe_customer_id="a-client-id",
+        adobe_customer={
+            **adobe_customer_factory(),
+            "status": AdobeCustomerStatus.SCREENING.value,
+        },
+    )
+    step = RollScreeningDueDate()
+
+    step(mpt_client, context, mock_next_step)  # act
+
+    mock_next_step.assert_called_once_with(mpt_client, context)
+    assert get_due_date(context.order) == dt.date(2025, 2, 4)
+    assert [(call.request.method, call.request.url) for call in requests_mocker.calls] == [
+        ("PUT", order_url),
+    ]
+    sent_due_date = get_fulfillment_parameter(
+        json.loads(requests_mocker.calls[0].request.body), Param.DUE_DATE.value
+    )
+    assert sent_due_date["value"] == "2025-02-04"
+    assert mock_adobe_client.mock_calls == []
+
+
+@freeze_time("2025-01-05")
+def test_roll_screening_due_date_step_already_rolled(
+    requests_mocker,
+    mpt_client,
+    mock_next_step,
+    order_factory,
+    fulfillment_parameters_factory,
+    adobe_customer_factory,
+):
+    order = order_factory(
+        fulfillment_parameters=fulfillment_parameters_factory(due_date="2025-02-04")
+    )
+    context = Context(
+        order=order,
+        order_id=order["id"],
+        adobe_customer_id="a-client-id",
+        adobe_customer={
+            **adobe_customer_factory(),
+            "status": AdobeCustomerStatus.SCREENING.value,
+        },
+    )
+    step = RollScreeningDueDate()
+
+    step(mpt_client, context, mock_next_step)  # act
+
+    mock_next_step.assert_called_once_with(mpt_client, context)
+    assert context.order == order
+    assert len(requests_mocker.calls) == 0
+
+
+@freeze_time("2025-01-05")
+@pytest.mark.parametrize(
+    "adobe_customer",
+    [
+        None,
+        {"status": AdobeCustomerStatus.PENDING.value},
+        {"status": AdobeCustomerStatus.ACTIVE.value},
+        {"status": AdobeCustomerStatus.COMPLIANCE_BLOCK.value},
+    ],
+)
+def test_roll_screening_due_date_step_not_in_screening(
+    adobe_customer,
+    requests_mocker,
+    mpt_client,
+    mock_next_step,
+    order_factory,
+    fulfillment_parameters_factory,
+):
+    order = order_factory(
+        fulfillment_parameters=fulfillment_parameters_factory(due_date="2025-01-10")
+    )
+    context = Context(order=order, order_id=order["id"], adobe_customer=adobe_customer)
+    step = RollScreeningDueDate()
+
+    step(mpt_client, context, mock_next_step)  # act
+
+    mock_next_step.assert_called_once_with(mpt_client, context)
+    assert context.order == order
+    assert len(requests_mocker.calls) == 0
+
+
+def test_purchase_pipeline_first_run_account_pending(
+    requests_mocker,
+    settings,
+    mpt_client,
+    purchase_context,
+    adobe_http_client,
+    adobe_customer_factory,
+):
+    adobe_api_url = settings.EXTENSION_CONFIG["ADOBE_API_BASE_URL"]
+    requests_mocker.post(
+        urljoin(adobe_api_url, "/v3/customers"),
+        status=201,
+        json={**adobe_customer_factory(), "status": AdobeCustomerStatus.PENDING.value},
+    )
+    requests_mocker.put(
+        f"https://localhost/public/v1/commerce/orders/{purchase_context.order_id}", json={}
+    )
+    requests_mocker.put(
+        f"https://localhost/public/v1/commerce/agreements/{purchase_context.agreement_id}",
+        json={},
+    )
+    pipeline = Pipeline(
+        CreateCustomer(),
+        CheckAccountStatus(),
+        GetPreviewOrder(),
+        SubmitNewOrder(),
+    )
+
+    pipeline.run(mpt_client, purchase_context)  # act
+
+    assert get_adobe_customer_id(purchase_context.order) == "a-client-id"
+    assert [(call.request.method, call.request.url) for call in requests_mocker.calls] == [
+        ("POST", urljoin(adobe_api_url, "/v3/customers")),
+        ("PUT", f"https://localhost/public/v1/commerce/orders/{purchase_context.order_id}"),
+        (
+            "PUT",
+            f"https://localhost/public/v1/commerce/agreements/{purchase_context.agreement_id}",
+        ),
+    ]
+
+
+def test_purchase_pipeline_later_run_account_pending(
+    requests_mocker, mpt_client, purchase_context, adobe_http_client, adobe_customer_factory
+):
+    purchase_context.adobe_customer_id = "a-client-id"
+    purchase_context.adobe_customer = {
+        **adobe_customer_factory(),
+        "status": AdobeCustomerStatus.PENDING.value,
+    }
+    pipeline = Pipeline(
+        CreateCustomer(),
+        CheckAccountStatus(),
+        GetPreviewOrder(),
+        SubmitNewOrder(),
+    )
+
+    pipeline.run(mpt_client, purchase_context)  # act
+
+    assert len(requests_mocker.calls) == 0
+
+
+@freeze_time("2025-01-05")
+@pytest.mark.parametrize("due_date", ["2025-01-04", "2025-02-03"])
+def test_purchase_pipeline_later_run_account_screening_rolls_due_date(
+    due_date,
+    requests_mocker,
+    mpt_client,
+    purchase_context,
+    adobe_http_client,
+    adobe_customer_factory,
+    order_factory,
+    fulfillment_parameters_factory,
+    processing_template_url_factory,
+    processing_template_response_factory,
+    screening_template,
+):
+    processing_template_response_factory(TEMPLATE_NAME_SCREENING, [screening_template])
+    order_url = f"https://localhost/public/v1/commerce/orders/{purchase_context.order_id}"
+    requests_mocker.put(order_url, json={})
+    purchase_context.order = order_factory(
+        fulfillment_parameters=fulfillment_parameters_factory(due_date=due_date)
+    )
+    purchase_context.order["template"] = screening_template
+    purchase_context.adobe_customer_id = "a-client-id"
+    purchase_context.adobe_customer = {
+        **adobe_customer_factory(),
+        "status": AdobeCustomerStatus.SCREENING.value,
+    }
+    pipeline = Pipeline(
+        RollScreeningDueDate(),
+        SetupDueDate(),
+        CreateCustomer(),
+        CheckAccountStatus(),
+        GetPreviewOrder(),
+        SubmitNewOrder(),
+    )
+
+    pipeline.run(mpt_client, purchase_context)  # act
+
+    assert get_due_date(purchase_context.order) == dt.date(2025, 2, 4)
+    assert [(call.request.method, call.request.url) for call in requests_mocker.calls] == [
+        ("PUT", order_url),
+        ("PUT", order_url),
+        ("GET", processing_template_url_factory(TEMPLATE_NAME_SCREENING)),
+    ]
+
+
+@freeze_time("2025-01-05")
+def test_purchase_pipeline_later_run_account_pending_due_date_reached(
+    mocker,
+    requests_mocker,
+    mpt_client,
+    purchase_context,
+    adobe_http_client,
+    adobe_customer_factory,
+    order_factory,
+    fulfillment_parameters_factory,
+):
+    mocked_switch_to_failed = mocker.patch(
+        "adobe_vipm.flows.fulfillment.shared.switch_order_to_failed", autospec=True
+    )
+    purchase_context.order = order_factory(
+        fulfillment_parameters=fulfillment_parameters_factory(due_date="2025-01-04")
+    )
+    purchase_context.adobe_customer_id = "a-client-id"
+    purchase_context.adobe_customer = {
+        **adobe_customer_factory(),
+        "status": AdobeCustomerStatus.PENDING.value,
+    }
+    pipeline = Pipeline(
+        RollScreeningDueDate(),
+        SetupDueDate(),
+        CreateCustomer(),
+        CheckAccountStatus(),
+        GetPreviewOrder(),
+        SubmitNewOrder(),
+    )
+
+    pipeline.run(mpt_client, purchase_context)  # act
+
+    mocked_switch_to_failed.assert_called_once_with(
+        mpt_client,
+        purchase_context.order,
+        ERR_DUE_DATE_REACHED.to_dict(due_date="2025-01-04"),
+    )
+    assert len(requests_mocker.calls) == 0
+
+
+def test_purchase_pipeline_later_run_account_active(
+    requests_mocker,
+    settings,
+    mpt_client,
+    purchase_context,
+    adobe_http_client,
+    adobe_customer_factory,
+    adobe_order_factory,
+    mock_get_adobe_product_by_marketplace_sku,
+    processing_template_url_factory,
+    processing_template_response_factory,
+    screening_template,
+):
+    processing_template_response_factory(TEMPLATE_NAME_SCREENING, [screening_template])
+    adobe_orders_url = urljoin(
+        settings.EXTENSION_CONFIG["ADOBE_API_BASE_URL"], "/v3/customers/a-client-id/orders"
+    )
+    requests_mocker.post(
+        adobe_orders_url,
+        status=200,
+        json=adobe_order_factory(order_type=ORDER_TYPE_PREVIEW),
+    )
+    requests_mocker.post(
+        adobe_orders_url,
+        status=202,
+        json=adobe_order_factory(order_type=ORDER_TYPE_NEW, status=AdobeOrderStatus.OPEN.value),
+    )
+    requests_mocker.put(
+        f"https://localhost/public/v1/commerce/orders/{purchase_context.order_id}", json={}
+    )
+    purchase_context.adobe_customer_id = "a-client-id"
+    purchase_context.adobe_customer = {
+        **adobe_customer_factory(),
+        "status": AdobeCustomerStatus.ACTIVE.value,
+    }
+    pipeline = Pipeline(
+        CreateCustomer(),
+        CheckAccountStatus(),
+        GetPreviewOrder(),
+        SubmitNewOrder(),
+    )
+
+    pipeline.run(mpt_client, purchase_context)  # act
+
+    assert [(call.request.method, call.request.url) for call in requests_mocker.calls] == [
+        ("GET", processing_template_url_factory(TEMPLATE_NAME_SCREENING)),
+        ("POST", f"{adobe_orders_url}?fetch-price=true"),
+        ("POST", adobe_orders_url),
+        ("PUT", f"https://localhost/public/v1/commerce/orders/{purchase_context.order_id}"),
+    ]
+
+
+def test_purchase_pipeline_first_run_account_screening(
+    requests_mocker,
+    settings,
+    mpt_client,
+    purchase_context,
+    adobe_http_client,
+    adobe_customer_factory,
+    processing_template_url_factory,
+    processing_template_response_factory,
+    screening_template,
+    purchase_template,
+):
+    adobe_customers_url = urljoin(settings.EXTENSION_CONFIG["ADOBE_API_BASE_URL"], "/v3/customers")
+    requests_mocker.post(
+        adobe_customers_url,
+        status=201,
+        json={**adobe_customer_factory(), "status": AdobeCustomerStatus.SCREENING.value},
+    )
+    processing_template_response_factory(TEMPLATE_NAME_PURCHASE, [purchase_template])
+    processing_template_response_factory(TEMPLATE_NAME_SCREENING, [screening_template])
+    order_url = f"https://localhost/public/v1/commerce/orders/{purchase_context.order_id}"
+    agreement_url = (
+        f"https://localhost/public/v1/commerce/agreements/{purchase_context.agreement_id}"
+    )
+    mocked_update_order = requests_mocker.put(order_url, json={})
+    requests_mocker.put(agreement_url, json={})
+    purchase_context.order["template"] = purchase_template
+    pipeline = Pipeline(
+        StartOrderProcessing(TEMPLATE_NAME_PURCHASE, template_to_keep=TEMPLATE_NAME_SCREENING),
+        CreateCustomer(),
+        CheckAccountStatus(),
+        GetPreviewOrder(),
+        SubmitNewOrder(),
+    )
+
+    pipeline.run(mpt_client, purchase_context)  # act
+
+    assert get_adobe_customer_id(purchase_context.order) == "a-client-id"
+    assert purchase_context.order["template"] == screening_template
+    assert [(call.request.method, call.request.url) for call in requests_mocker.calls] == [
+        ("GET", processing_template_url_factory(TEMPLATE_NAME_PURCHASE)),
+        ("POST", adobe_customers_url),
+        ("PUT", order_url),
+        ("PUT", agreement_url),
+        ("GET", processing_template_url_factory(TEMPLATE_NAME_SCREENING)),
+        ("PUT", order_url),
+    ]
+    assert json.loads(mocked_update_order.calls[1].request.body) == {"template": screening_template}
+
+
+def test_purchase_pipeline_later_run_account_screening(
+    requests_mocker,
+    mpt_client,
+    purchase_context,
+    adobe_http_client,
+    adobe_customer_factory,
+    processing_template_url_factory,
+    processing_template_response_factory,
+    screening_template,
+    purchase_template,
+):
+    processing_template_response_factory(TEMPLATE_NAME_PURCHASE, [purchase_template])
+    processing_template_response_factory(TEMPLATE_NAME_SCREENING, [screening_template])
+    purchase_context.order["template"] = screening_template
+    purchase_context.adobe_customer_id = "a-client-id"
+    purchase_context.adobe_customer = {
+        **adobe_customer_factory(),
+        "status": AdobeCustomerStatus.SCREENING.value,
+    }
+    pipeline = Pipeline(
+        StartOrderProcessing(TEMPLATE_NAME_PURCHASE, template_to_keep=TEMPLATE_NAME_SCREENING),
+        CreateCustomer(),
+        CheckAccountStatus(),
+        GetPreviewOrder(),
+        SubmitNewOrder(),
+    )
+
+    pipeline.run(mpt_client, purchase_context)  # act
+
+    assert purchase_context.order["template"] == screening_template
+    assert [(call.request.method, call.request.url) for call in requests_mocker.calls] == [
+        ("GET", processing_template_url_factory(TEMPLATE_NAME_PURCHASE)),
+        ("GET", processing_template_url_factory(TEMPLATE_NAME_SCREENING)),
+        ("GET", processing_template_url_factory(TEMPLATE_NAME_SCREENING)),
+    ]
+
+
+def test_purchase_pipeline_account_active_after_screening(
+    requests_mocker,
+    settings,
+    mpt_client,
+    purchase_context,
+    adobe_http_client,
+    adobe_customer_factory,
+    adobe_order_factory,
+    mock_get_adobe_product_by_marketplace_sku,
+    processing_template_url_factory,
+    processing_template_response_factory,
+    screening_template,
+    purchase_template,
+):
+    processing_template_response_factory(TEMPLATE_NAME_PURCHASE, [purchase_template])
+    processing_template_response_factory(TEMPLATE_NAME_SCREENING, [screening_template])
+    adobe_orders_url = urljoin(
+        settings.EXTENSION_CONFIG["ADOBE_API_BASE_URL"], "/v3/customers/a-client-id/orders"
+    )
+    requests_mocker.post(
+        adobe_orders_url,
+        status=200,
+        json=adobe_order_factory(order_type=ORDER_TYPE_PREVIEW),
+    )
+    requests_mocker.post(
+        adobe_orders_url,
+        status=202,
+        json=adobe_order_factory(order_type=ORDER_TYPE_NEW, status=AdobeOrderStatus.OPEN.value),
+    )
+    order_url = f"https://localhost/public/v1/commerce/orders/{purchase_context.order_id}"
+    mocked_update_order = requests_mocker.put(order_url, json={})
+    purchase_context.order["template"] = screening_template
+    purchase_context.adobe_customer_id = "a-client-id"
+    purchase_context.adobe_customer = {
+        **adobe_customer_factory(),
+        "status": AdobeCustomerStatus.ACTIVE.value,
+    }
+    pipeline = Pipeline(
+        StartOrderProcessing(TEMPLATE_NAME_PURCHASE, template_to_keep=TEMPLATE_NAME_SCREENING),
+        CreateCustomer(),
+        CheckAccountStatus(),
+        GetPreviewOrder(),
+        SubmitNewOrder(),
+    )
+
+    pipeline.run(mpt_client, purchase_context)  # act
+
+    assert purchase_context.order["template"] == purchase_template
+    assert [(call.request.method, call.request.url) for call in requests_mocker.calls] == [
+        ("GET", processing_template_url_factory(TEMPLATE_NAME_PURCHASE)),
+        ("GET", processing_template_url_factory(TEMPLATE_NAME_SCREENING)),
+        ("GET", processing_template_url_factory(TEMPLATE_NAME_SCREENING)),
+        ("GET", processing_template_url_factory(TEMPLATE_NAME_PURCHASE)),
+        ("PUT", order_url),
+        ("POST", f"{adobe_orders_url}?fetch-price=true"),
+        ("POST", adobe_orders_url),
+        ("PUT", order_url),
+    ]
+    assert json.loads(mocked_update_order.calls[0].request.body) == {"template": purchase_template}
+
+
 def test_fulfill_purchase_order(mocker, mock_mpt_client, mock_order):
     mocked_pipeline_instance = mocker.MagicMock()
     mocked_pipeline_ctor = mocker.patch(
@@ -572,11 +1619,13 @@ def test_fulfill_purchase_order(mocker, mock_mpt_client, mock_order):
         SetupContext,
         DiscardCarriedOverFlexDiscounts,
         StartOrderProcessing,
+        RollScreeningDueDate,
         SetupDueDate,
         ValidateDuplicateLines,
         ValidateGovernmentLGA,
         PrepareCustomerData,
         CreateCustomer,
+        CheckAccountStatus,
         ValidateEducationSubSegments,
         Validate3YCCommitment,
         SelectFlexDiscounts,
@@ -596,6 +1645,7 @@ def test_fulfill_purchase_order(mocker, mock_mpt_client, mock_order):
     actual_steps = [type(step) for step in mocked_pipeline_ctor.mock_calls[0].args]
     assert actual_steps == expected_steps
     assert mocked_pipeline_ctor.mock_calls[0].args[2].template_name == TEMPLATE_NAME_PURCHASE
-    assert mocked_pipeline_ctor.mock_calls[0].args[19].template_name == TEMPLATE_NAME_PURCHASE
+    assert mocked_pipeline_ctor.mock_calls[0].args[2].template_to_keep == TEMPLATE_NAME_SCREENING
+    assert mocked_pipeline_ctor.mock_calls[0].args[21].template_name == TEMPLATE_NAME_PURCHASE
     mocked_context_ctor.assert_called_once_with(order=mock_order)
     mocked_pipeline_instance.run.assert_called_once_with(mock_mpt_client, mocked_context)

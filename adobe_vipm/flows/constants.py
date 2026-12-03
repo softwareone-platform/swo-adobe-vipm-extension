@@ -288,6 +288,7 @@ TEMPLATE_NAME_PURCHASE = "Purchase"
 TEMPLATE_NAME_CHANGE = "Change"
 TEMPLATE_NAME_DELAYED = "Delayed"
 TEMPLATE_NAME_TERMINATION = "Termination"
+TEMPLATE_NAME_SCREENING = "Screening"
 TEMPLATE_ASSET_DEFAULT = "Default"
 TEMPLATE_CONFIGURATION_AUTORENEWAL_ENABLE = "EnableAutoRenewal"
 TEMPLATE_CONFIGURATION_AUTORENEWAL_DISABLE = "DisableAutoRenewal"
@@ -511,6 +512,12 @@ ERR_RETURN_VIOLATES_3YC = ValidationError(
     "VIPM0059",
     "Adobe rejected the return because it would reduce the three-year commitment below its "
     "minimum commit quantity: {error}.",
+)
+
+ERR_ADOBE_ACCOUNT_COMPLIANCE_BLOCK = ValidationError(
+    "VIPM0060",
+    "Account creation failed during screening as part of Adobe's ongoing trade compliance "
+    "program. Please contact your SoftwareOne representative.",
 )
 
 ERR_EARLY_RENEWAL_IN_PROGRESS = ValidationError(
