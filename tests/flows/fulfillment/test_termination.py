@@ -25,6 +25,7 @@ from adobe_vipm.flows.fulfillment.termination import (
     fulfill_termination_order,
 )
 from adobe_vipm.flows.helpers import SetupContext, Validate3YCCommitment
+from adobe_vipm.flows.pipeline import Cursor
 
 
 @pytest.mark.parametrize(
@@ -89,7 +90,9 @@ def test_get_returnable_orders_step(
     mocked_next_step = mocker.MagicMock()
     mock_adobe_client.get_returnable_orders_by_subscription_id.return_value = returnable_orders
     mock_adobe_client.get_subscriptions.return_value = {
-        "items": [{"status": "1000", "offerId": sku}]
+        "items": [
+            {"subscriptionId": "6158e1cf0e4414a9b3a06d123969fdNA", "status": "1000", "offerId": sku}
+        ]
     }
     context = Context(
         order=order,
@@ -144,7 +147,9 @@ def test_get_returnable_orders_step_after_partial_return(
     )
     mock_adobe_client.get_returnable_orders_by_subscription_id.return_value = returnable_orders
     mock_adobe_client.get_subscriptions.return_value = {
-        "items": [{"status": "1000", "offerId": sku}]
+        "items": [
+            {"subscriptionId": "6158e1cf0e4414a9b3a06d123969fdNA", "status": "1000", "offerId": sku}
+        ]
     }
     adobe_customer = adobe_customer_factory()
     context = Context(
@@ -388,7 +393,13 @@ def test_get_returnable_orders_step_inactive_subscription(
     adobe_customer = adobe_customer_factory()
     sku = order["lines"][0]["item"]["externalIds"]["vendor"]
     mock_adobe_client.get_subscriptions.return_value = {
-        "items": [{"status": "INACTIVE", "offerId": sku}]
+        "items": [
+            {
+                "subscriptionId": "6158e1cf0e4414a9b3a06d123969fdNA",
+                "status": "1004",
+                "offerId": sku,
+            }
+        ]
     }
     mocked_switch_to_failed = mocker.patch(
         "adobe_vipm.flows.fulfillment.termination.switch_order_to_failed",
@@ -426,7 +437,9 @@ def test_get_returnable_orders_step_no_returnable_orders(
     adobe_customer = adobe_customer_factory()
     sku = order["lines"][0]["item"]["externalIds"]["vendor"]
     mock_adobe_client.get_subscriptions.return_value = {
-        "items": [{"status": "1000", "offerId": sku}]
+        "items": [
+            {"subscriptionId": "6158e1cf0e4414a9b3a06d123969fdNA", "status": "1000", "offerId": sku}
+        ]
     }
     mock_adobe_client.get_returnable_orders_by_subscription_id.return_value = []
     mocked_switch_to_failed = mocker.patch(
@@ -461,3 +474,152 @@ def test_get_returnable_orders_step_no_returnable_orders(
         ERR_INVALID_TERMINATION_ORDER_QUANTITY.to_dict(),
     )
     mocked_next_step.assert_not_called()
+
+
+def test_get_returnable_orders_step_uses_line_subscription_not_first_same_sku(
+    mocker,
+    mock_adobe_client,
+    mock_mpt_client,
+    order_factory,
+    lines_factory,
+    adobe_customer_factory,
+    adobe_order_factory,
+    adobe_items_factory,
+    adobe_subscription_factory,
+):
+    order = order_factory(lines=lines_factory(quantity=0, old_quantity=7))
+    adobe_customer = adobe_customer_factory()
+    sku = order["lines"][0]["item"]["externalIds"]["vendor"]
+    adobe_order = adobe_order_factory(
+        order_type="NEW",
+        items=adobe_items_factory(quantity=7, subscription_id="6158e1cf0e4414a9b3a06d123969fdNA"),
+    )
+    returnable_orders = [ReturnableOrderInfo(adobe_order, adobe_order["lineItems"][0], 7)]
+    mock_adobe_client.get_subscriptions.return_value = {
+        "items": [
+            adobe_subscription_factory(
+                subscription_id="other-deployment-sub-id",
+                offer_id=f"{sku}A",
+                status="1004",
+            ),
+            adobe_subscription_factory(
+                subscription_id="6158e1cf0e4414a9b3a06d123969fdNA",
+                offer_id=f"{sku}A",
+            ),
+        ]
+    }
+    mock_adobe_client.get_returnable_orders_by_subscription_id.return_value = returnable_orders
+    mocked_switch_to_failed = mocker.patch(
+        "adobe_vipm.flows.fulfillment.termination.switch_order_to_failed",
+        autospec=True,
+    )
+    mocked_next_step = mocker.create_autospec(Cursor([], None))
+    context = Context(
+        order=order,
+        authorization_id=order["authorization"]["id"],
+        downsize_lines=order["lines"],
+        adobe_customer_id=adobe_customer["customerId"],
+        adobe_customer=adobe_customer,
+    )
+
+    GetReturnableOrders()(mock_mpt_client, context, mocked_next_step)  # act
+
+    assert (
+        mocked_switch_to_failed.called,
+        mocked_next_step.called,
+        context.adobe_returnable_orders[sku],
+    ) == (False, True, returnable_orders)
+
+
+def test_get_returnable_orders_step_fails_when_line_subscription_not_listed(
+    mocker,
+    mock_adobe_client,
+    mock_mpt_client,
+    order_factory,
+    lines_factory,
+    adobe_customer_factory,
+    adobe_subscription_factory,
+):
+    order = order_factory(lines=lines_factory(quantity=0, old_quantity=7))
+    adobe_customer = adobe_customer_factory()
+    sku = order["lines"][0]["item"]["externalIds"]["vendor"]
+    mock_adobe_client.get_subscriptions.return_value = {
+        "items": [
+            adobe_subscription_factory(
+                subscription_id="other-deployment-sub-id",
+                offer_id=f"{sku}A",
+                status="1004",
+            ),
+        ]
+    }
+    mock_adobe_client.get_returnable_orders_by_subscription_id.return_value = []
+    mocked_switch_to_failed = mocker.patch(
+        "adobe_vipm.flows.fulfillment.termination.switch_order_to_failed",
+        autospec=True,
+    )
+    mocked_next_step = mocker.create_autospec(Cursor([], None))
+    context = Context(
+        order=order,
+        authorization_id=order["authorization"]["id"],
+        downsize_lines=order["lines"],
+        adobe_customer_id=adobe_customer["customerId"],
+        adobe_customer=adobe_customer,
+    )
+
+    GetReturnableOrders()(mock_mpt_client, context, mocked_next_step)  # act
+
+    assert (mocked_switch_to_failed.call_args_list, mocked_next_step.called) == (
+        [
+            mocker.call(
+                mock_mpt_client, context.order, ERR_INVALID_TERMINATION_ORDER_QUANTITY.to_dict()
+            )
+        ],
+        False,
+    )
+
+
+@pytest.mark.parametrize("status", ["1002", "1009"])
+def test_get_returnable_orders_step_fails_when_line_subscription_not_inactive_nor_returnable(
+    mocker,
+    mock_adobe_client,
+    mock_mpt_client,
+    order_factory,
+    lines_factory,
+    adobe_customer_factory,
+    adobe_subscription_factory,
+    status,
+):
+    order = order_factory(lines=lines_factory(quantity=0, old_quantity=7))
+    adobe_customer = adobe_customer_factory()
+    mock_adobe_client.get_subscriptions.return_value = {
+        "items": [
+            adobe_subscription_factory(
+                subscription_id="6158e1cf0e4414a9b3a06d123969fdNA",
+                status=status,
+            ),
+        ]
+    }
+    mock_adobe_client.get_returnable_orders_by_subscription_id.return_value = []
+    mocked_switch_to_failed = mocker.patch(
+        "adobe_vipm.flows.fulfillment.termination.switch_order_to_failed",
+        autospec=True,
+    )
+    mocked_next_step = mocker.create_autospec(Cursor([], None))
+    context = Context(
+        order=order,
+        authorization_id=order["authorization"]["id"],
+        downsize_lines=order["lines"],
+        adobe_customer_id=adobe_customer["customerId"],
+        adobe_customer=adobe_customer,
+    )
+
+    GetReturnableOrders()(mock_mpt_client, context, mocked_next_step)  # act
+
+    assert (mocked_switch_to_failed.call_args_list, mocked_next_step.called) == (
+        [
+            mocker.call(
+                mock_mpt_client, context.order, ERR_INVALID_TERMINATION_ORDER_QUANTITY.to_dict()
+            )
+        ],
+        False,
+    )

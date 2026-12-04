@@ -17,7 +17,7 @@ from adobe_vipm.flows.utils.parameter import (
     get_switch_payload,
     is_ordering_param_required,
 )
-from adobe_vipm.flows.utils.subscription import is_line_item_active_subscription
+from adobe_vipm.flows.utils.subscription import is_adobe_subscription_inactive
 
 
 def validate_subscription_and_returnable_orders(
@@ -49,7 +49,7 @@ def validate_subscription_and_returnable_orders(
         context.adobe_customer_id,
     )
 
-    if not is_line_item_active_subscription(subscriptions, line):
+    if is_adobe_subscription_inactive(subscriptions, subscription_id):
         return True, []
 
     returnable_orders = adobe_client.get_returnable_orders_by_subscription_id(
