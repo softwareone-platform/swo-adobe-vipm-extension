@@ -88,8 +88,8 @@ from .subscription import (
     get_subscription_by_line_and_item_id,
     get_template_name_by_subscription,
     get_transfer_item_sku_by_subscription,
+    is_adobe_subscription_inactive,
     is_consumables_sku,
-    is_line_item_active_subscription,
     is_same_product,
     is_transferring_item_expired,
 )

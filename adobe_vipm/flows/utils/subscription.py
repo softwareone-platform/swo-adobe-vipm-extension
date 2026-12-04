@@ -4,7 +4,7 @@ import logging
 from mpt_extension_sdk.mpt_http.utils import find_first
 
 from adobe_vipm.adobe.constants import AdobeSubscriptionStatus
-from adobe_vipm.adobe.utils import get_item_by_partial_sku
+from adobe_vipm.adobe.utils import get_item_by_subcription_id
 from adobe_vipm.flows.constants import (
     TEMPLATE_SUBSCRIPTION_AUTORENEWAL_DISABLE,
     TEMPLATE_SUBSCRIPTION_AUTORENEWAL_ENABLE,
@@ -91,21 +91,19 @@ def are_all_transferring_items_expired(adobe_items: list[dict]) -> bool:
     return all(is_transferring_item_expired(item) for item in adobe_items)
 
 
-def is_line_item_active_subscription(subscriptions: list[dict], line: dict) -> bool:
+def is_adobe_subscription_inactive(subscriptions: dict, subscription_id: str | None) -> bool:
     """
-    Checks that Adobe subscription related to the MPT Order line is active.
+    Checks that Adobe lists the given subscription as inactive.
 
     Args:
-        subscriptions: list of Adobe subscriptions.
-        line: MPT order or Agreement line.
+        subscriptions: Adobe subscriptions of the customer.
+        subscription_id: Adobe subscription id.
 
     Returns:
-        If Adobe subscription related to the MPT order line is active.
+        True if the subscription is listed and inactive, False otherwise.
     """
-    adobe_item = get_item_by_partial_sku(
-        subscriptions["items"], line["item"]["externalIds"]["vendor"]
-    )
-    return adobe_item["status"] == AdobeSubscriptionStatus.ACTIVE
+    adobe_subscription = get_item_by_subcription_id(subscriptions["items"], subscription_id)
+    return adobe_subscription.get("status") == AdobeSubscriptionStatus.INACTIVE
 
 
 def get_transfer_item_sku_by_subscription(trf: dict, sub_id: str) -> str | None:

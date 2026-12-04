@@ -89,6 +89,11 @@ sent and the agreement is synced so MPT quantities match Adobe.
 
 Termination Orders still require the whole subscription quantity to be
 returnable (`VIPM0033`). They now return each line's `remainingQuantity`.
+Validation and fulfilment check the line's own Adobe subscription, matched by
+its subscription id, not the first customer subscription with the same SKU. A
+line is skipped without a RETURN only when Adobe lists that subscription as
+inactive (`1004`); an active, pending, scheduled or unlisted subscription with
+nothing returnable fails the order with `VIPM0033`.
 When a termination returns more than one order line, it places the RETURN
 orders one at a time: the next RETURN is placed only after the previous one is
 complete, and while one is open the order stays in Processing until the next
