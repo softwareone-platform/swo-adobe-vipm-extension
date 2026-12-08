@@ -399,6 +399,37 @@ def test_create_customer_step_exception(
     mock_next_step.assert_not_called()
 
 
+def test_create_customer_step_next_step_error_not_handled(
+    mocker,
+    mock_adobe_client,
+    mock_next_step,
+    mock_mpt_client,
+    mock_order,
+    adobe_customer_factory,
+    adobe_api_error_factory,
+):
+    mock_adobe_client.create_customer_account.return_value = adobe_customer_factory()
+    mocker.patch.object(CreateCustomer, "save_data", autospec=True)
+    mocked_handle_error = mocker.patch.object(CreateCustomer, "handle_error", autospec=True)
+    error = AdobeAPIError(400, adobe_api_error_factory("1234", "api error"))
+    mock_next_step.side_effect = error
+    context = Context(
+        product_id="PRD-1111-1111",
+        order=mock_order,
+        agreement_id="agreement-id",
+        authorization_id="auth-id",
+        seller_id="seller-id",
+        market_segment="COM",
+    )
+    step = CreateCustomer()
+
+    with pytest.raises(AdobeAPIError) as exc_info:
+        step(mock_mpt_client, context, mock_next_step)
+
+    assert exc_info.value is error
+    mocked_handle_error.assert_not_called()
+
+
 def test_create_customer_step_already_created(mocker, mock_adobe_client, mock_order):
     mocked_save_data = mocker.patch.object(CreateCustomer, "save_data")
     mocked_client = mocker.MagicMock()
