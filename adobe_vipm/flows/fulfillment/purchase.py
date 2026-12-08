@@ -310,10 +310,11 @@ class CreateCustomer(Step):
             context.adobe_customer = customer
 
             self.save_data(client, context)
-            next_step(client, context)
         except AdobeError as error:
             logger.exception("Create Customer failed")
             self.handle_error(client, context, error)
+        else:
+            next_step(client, context)
 
 
 class RollScreeningDueDate(Step):
