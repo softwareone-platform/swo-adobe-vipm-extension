@@ -45,7 +45,7 @@ class SubscriptionUpdateError(AdobeError):
 class AdobeHttpError(AdobeError):
     """Basic Adobe API HTTP error."""
 
-    def __init__(self, status_code: int, response_content: str):
+    def __init__(self, status_code: int, response_content: str) -> None:
         self.status_code = status_code
         self.response_content = response_content
         super().__init__(f"{self.status_code} - {self.response_content}")

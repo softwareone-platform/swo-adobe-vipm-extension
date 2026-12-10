@@ -95,7 +95,7 @@ class UpdateRenewalQuantities(Step):
     to maintain the compliant with the 3yc minimum quantities.
     """
 
-    def __init__(self):
+    def __init__(self) -> None:
         self.error = None
 
     def __call__(self, client, context, next_step):

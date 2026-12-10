@@ -82,7 +82,7 @@ class AgreementSyncer:  # noqa: WPS214
         adobe_subscriptions: list[dict],
         *,
         dry_run: bool,
-    ):
+    ) -> None:
         self._mpt_client = mpt_client
         self._adobe_client = adobe_client
         self._agreement = agreement

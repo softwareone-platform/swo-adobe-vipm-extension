@@ -380,7 +380,7 @@ class ApplyRenewalDiscountCodes(Step):
 class _CodeVerdicts:
     """The plan's discount codes Adobe confirmed, and a description of each it did not."""
 
-    def __init__(self):
+    def __init__(self) -> None:
         self.confirmed = set()
         self.refusals = []
 

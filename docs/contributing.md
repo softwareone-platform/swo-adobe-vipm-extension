@@ -47,6 +47,20 @@ Repository-specific expectations:
 - keep tests under [`tests/`](../tests), mirroring production structure where practical
 - update documentation in the matching file under [`docs/`](.) when runtime, testing, or setup behavior changes
 
+## Type Annotations
+
+Production code under [`adobe_vipm/`](../adobe_vipm) and [`migrations/`](../migrations) must have type annotations ([python-coding.md](https://github.com/softwareone-platform/mpt-extension-skills/blob/main/standards/python-coding.md) rule 1). Tests must not have them ([unittests.md](https://github.com/softwareone-platform/mpt-extension-skills/blob/main/standards/unittests.md) rule 3); mypy excludes `tests/`.
+
+How it is enforced:
+
+- `make check` runs `mypy .` with the strict `[tool.mypy]` settings in [`pyproject.toml`](../pyproject.toml), as in the extension template. Strict mode rejects missing or partial annotations and also reports type errors.
+- Modules that had mypy errors when mypy was added are in the legacy `ignore_errors = true` override at the end of `pyproject.toml` ("Legacy mypy backlog"). mypy does not report errors in those modules. The list only shrinks; never add a module to it. New modules and modules not on the list are checked in full.
+
+Rules for contributors:
+
+- Annotate any function you add or touch, including in legacy modules. mypy does not check legacy modules, so reviewers enforce this there.
+- To clean a legacy module, fix all its mypy errors, remove it from the legacy list, and run `make check`. Keep a cleanup in its own pull request, one package or module at a time. A module that calls untyped functions of another legacy module gets `no-untyped-call` errors, so clean modules bottom-up.
+
 ## Validation Before Review
 
 Use the repository command entry points before review:

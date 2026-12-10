@@ -32,3 +32,28 @@ repos:
             flake8-pyproject==1.2.*,
             wemake-python-styleguide==1.8.1,
           ]
+
+  - repo: https://github.com/pre-commit/mirrors-mypy
+    rev: v2.4.1
+    hooks:
+      - id: mypy
+        args: ["."]
+        files: \.py$|^pyproject\.toml$
+        types_or: [python, toml]
+        pass_filenames: false
+        # keep in sync with the project and typing dependencies in pyproject.toml
+        additional_dependencies:
+          - django==4.2.*
+          - jinja2==3.1.*
+          - markdown-it-py==4.3.*
+          - mpt-extension-sdk==5.22.*
+          - mpt-tool==6.0.*
+          - mypy==2.4.1
+          - openpyxl==3.1.*
+          - phonenumbers==9.0.*
+          - pyairtable==3.3.*
+          - python-dateutil==4.0.*
+          - regex==2026.*
+          - requests==2.33.*
+          - types-openpyxl==3.1.*
+          - types-requests==2.33.*
