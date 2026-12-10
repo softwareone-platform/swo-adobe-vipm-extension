@@ -368,6 +368,7 @@ def test_apply_renewal_discount_codes_step(
             renewal_context.adobe_customer_id,
             "new-code-sub-id",
             auto_renewal=True,
+            quantity=15,
             flex_discount_codes=["CODE-1"],
         ),
         mocker.call(
@@ -375,6 +376,7 @@ def test_apply_renewal_discount_codes_step(
             renewal_context.adobe_customer_id,
             "replace-sub-id",
             auto_renewal=True,
+            quantity=15,
             flex_discount_codes=["CODE-2"],
         ),
         mocker.call(
@@ -382,6 +384,7 @@ def test_apply_renewal_discount_codes_step(
             renewal_context.adobe_customer_id,
             "cleared-sub-id",
             auto_renewal=True,
+            quantity=15,
             reset_flex_discount_codes=True,
         ),
     ]
@@ -390,6 +393,49 @@ def test_apply_renewal_discount_codes_step(
         for change in renewal_context.renewal_applied_changes
     ] == [("new-code-sub-id", True), ("replace-sub-id", True), ("cleared-sub-id", True)]
     mocked_next_step.assert_called_once_with(mock_mpt_client, renewal_context)
+
+
+@pytest.mark.parametrize(
+    ("snapshot_enabled", "snapshot_quantity", "renewal_quantity", "expected_quantity"),
+    [
+        (True, 6, 6, 6),
+        (True, 6, 8, 8),
+        (True, 6, 4, 6),
+        (True, None, 8, 8),
+        (False, 5, 6, 6),
+        (False, 5, 4, 4),
+    ],
+)
+def test_apply_renewal_discount_codes_step_sends_the_renewal_quantity(
+    mocker,
+    mock_adobe_client,
+    mock_mpt_client,
+    renewal_context,
+    snapshot_enabled,
+    snapshot_quantity,
+    renewal_quantity,
+    expected_quantity,
+):
+    renewal_context.renewal_plan_subscriptions = [
+        plan_entry(
+            renewal_quantity=renewal_quantity,
+            flex_discount_codes=["CODE-1"],
+            snapshot_enabled=snapshot_enabled,
+            snapshot_quantity=snapshot_quantity,
+        ),
+    ]
+    mocked_next_step = mocker.MagicMock(spec=Cursor)
+
+    ApplyRenewalDiscountCodes()(mock_mpt_client, renewal_context, mocked_next_step)  # act
+
+    mock_adobe_client.update_subscription.assert_called_once_with(
+        renewal_context.authorization_id,
+        renewal_context.adobe_customer_id,
+        "renewing-sub-id",
+        auto_renewal=True,
+        quantity=expected_quantity,
+        flex_discount_codes=["CODE-1"],
+    )
 
 
 def test_apply_renewal_discount_codes_step_adobe_error_reverses_and_fails(

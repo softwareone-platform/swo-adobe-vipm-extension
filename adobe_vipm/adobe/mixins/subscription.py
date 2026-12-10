@@ -146,7 +146,9 @@ class SubscriptionClientMixin:
             auto_renewal: Set if the subscription must be auto renewed on the anniversary
             date or not. Default to True.
             quantity: The quantity of licenses that must be renewed on the anniversary date.
-            Default to None mean to leave it unchanged.
+            None omits it: with auto_renewal True, Adobe renews all active licenses and
+            resets a renewal quantity set earlier to the current quantity; with
+            auto_renewal False, Adobe ignores it. Pass the held renewal quantity to keep it.
             flex_discount_codes: Flexible discount codes to apply at the renewal. Default
             to None mean to leave them unchanged.
             reset_flex_discount_codes: When True, sends the `reset-flex-discount-codes=true`
@@ -164,7 +166,7 @@ class SubscriptionClientMixin:
             },
         }
         # Zero is a meaningful renewal quantity (e.g. restoring a snapshot);
-        # only None means "leave it unchanged".
+        # only None omits the field.
         if quantity is not None:
             payload["autoRenewal"][Param.RENEWAL_QUANTITY.value] = quantity
         if flex_discount_codes is not None:
