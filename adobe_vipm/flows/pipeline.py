@@ -86,5 +86,5 @@ class Pipeline:
         execute = Cursor(self.queue, error_handler or _default_error_handler)
         return execute(client, context)
 
-    def __len__(self):
+    def __len__(self) -> int:
         return len(self.queue)

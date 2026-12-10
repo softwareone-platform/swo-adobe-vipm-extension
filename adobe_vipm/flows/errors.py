@@ -11,7 +11,7 @@ class MPTError(Exception):
 class MPTHttpError(MPTError):
     """Base exception for MPT Http errors."""
 
-    def __init__(self, status_code: int, content: str):
+    def __init__(self, status_code: int, content: str) -> None:
         self.status_code = status_code
         self.content = content
         super().__init__(f"{self.status_code} - {self.content}")
@@ -29,14 +29,14 @@ class MPTAPIError(MPTHttpError):
         self.trace_id = payload.get("traceId")
         self.errors = payload.get("errors")
 
-    def __str__(self):
+    def __str__(self) -> str:
         base = f"{self.status} {self.title} - {self.detail} ({self.trace_id})"
 
         if self.errors:
             return f"{base}\n{json.dumps(self.errors, indent=2)}"
         return base
 
-    def __repr__(self):
+    def __repr__(self) -> str:
         return str(self.payload)
 
 
@@ -91,7 +91,7 @@ class AirTableError(Exception):
 class AirTableHttpError(AirTableError):
     """Base exception for Airtable Http Error."""
 
-    def __init__(self, status_code: int, content: str):
+    def __init__(self, status_code: int, content: str) -> None:
         self.status_code = status_code
         self.content = content
         super().__init__(f"{self.status_code} - {self.content}")

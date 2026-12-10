@@ -1025,7 +1025,7 @@ class StartOrderProcessing(Step):
     The template is left untouched when the order is on the template to keep.
     """
 
-    def __init__(self, template_name: str, template_to_keep: str | None = None):
+    def __init__(self, template_name: str, template_to_keep: str | None = None) -> None:
         self.template_name = template_name
         self.template_to_keep = template_to_keep
 
@@ -1881,7 +1881,7 @@ class CheckManualRenewalSubscriptions(Step):
     failed renewal preview is reported as a draft error.
     """
 
-    def __init__(self, *, is_validation: bool = False):
+    def __init__(self, *, is_validation: bool = False) -> None:
         self.is_validation = is_validation
 
     def __call__(self, client, context, next_step):
@@ -2336,7 +2336,7 @@ class PreviewRenewalOrders(Step):
     looked up, and a failed preview is reported as a draft error.
     """
 
-    def __init__(self, *, select_flex_discounts: bool = False, is_validation: bool = False):
+    def __init__(self, *, select_flex_discounts: bool = False, is_validation: bool = False) -> None:
         self.select_flex_discounts = select_flex_discounts
         self.is_validation = is_validation
 

@@ -39,7 +39,7 @@ class SubscriptionSyncer:
         subscriptions_for_update: list[dict],
         *,
         dry_run: bool,
-    ):
+    ) -> None:
         self._subscriptions_for_update = subscriptions_for_update
         self._mpt_client = mpt_client
         self._agreement = agreement

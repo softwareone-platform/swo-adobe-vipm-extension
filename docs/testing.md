@@ -33,10 +33,12 @@ make check-all
 Repository command mapping:
 
 - `make test` runs `pytest`
-- `make check` runs `ruff format --check`, `ruff check`, `flake8`, and `uv lock --check`
+- `make check` runs `ruff format --check`, `ruff check`, `flake8`, `mypy .`, and `uv lock --check`; for the mypy legacy list see [contributing.md](contributing.md#type-annotations)
 - `make check-all` runs both checks and tests
 
 The CI workflow in [`.github/workflows/pr-build-merge.yml`](../.github/workflows/pr-build-merge.yml) uses the same `make build` and `make check-all` flow.
+
+Pre-commit runs `mypy .` on every commit that changes a Python file or `pyproject.toml`. The hook installs the dependencies listed in [`.pre-commit-config.yaml`](../.pre-commit-config.yaml); keep them in sync with `pyproject.toml`.
 
 ## Pytest Configuration
 

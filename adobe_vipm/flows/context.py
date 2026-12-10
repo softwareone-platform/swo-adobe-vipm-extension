@@ -55,7 +55,7 @@ class Context:
     flex_discount_selection: dict = field(default_factory=dict)
     flex_discount_rejections: dict = field(default_factory=dict)
 
-    def __str__(self):
+    def __str__(self) -> str:
         due_date = self.due_date.strftime("%Y-%m-%d") if self.due_date else "-"
         return (
             f"{self.product_id} {(self.type or '-').upper()} {self.agreement_id} {self.order_id} "
