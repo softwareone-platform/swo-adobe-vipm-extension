@@ -276,6 +276,14 @@ class ApplyRenewalDiscountCodes(Step):
     the customer removed them in the wizard (``clear_flex_discount_codes``),
     which clears them with the reset flag. Codes already in place are skipped,
     so retries are safe.
+
+    Adobe resets the renewal quantity to the current quantity on an update
+    that omits it, so each update sends a renewal quantity too. A planned
+    increase is sent already here, so ValidateRenewalDiscountCodes previews
+    the codes at the quantity they will renew at; an increase cannot breach
+    the 3YC committed minimum. A planned decrease keeps the quantity the
+    subscription holds, and UpdateRenewalSubscriptions applies it after
+    every increase.
     """
 
     def __call__(self, client, context, next_step):
@@ -292,6 +300,7 @@ class ApplyRenewalDiscountCodes(Step):
                     context.adobe_customer_id,
                     plan["subscription_id"],
                     auto_renewal=True,
+                    quantity=self._codes_update_quantity(plan),
                     **update,
                 )
             except AdobeAPIError as error:
@@ -352,6 +361,20 @@ class ApplyRenewalDiscountCodes(Step):
         if plan.get("clear_flex_discount_codes") and stored_codes:
             return {"reset_flex_discount_codes": True}
         return None
+
+    def _codes_update_quantity(self, plan: dict) -> int:
+        """
+        Return the renewal quantity to send with the plan's codes update.
+
+        A subscription that had auto-renewal off was enabled with the plan's
+        quantity by EnableRenewalSubscriptions. Any other gets the larger of
+        the plan's quantity and the one it holds, so only a decrease waits for
+        UpdateRenewalSubscriptions.
+        """
+        snapshot = plan["snapshot"]
+        if not snapshot["enabled"]:
+            return plan["renewal_quantity"]
+        return max(plan["renewal_quantity"], snapshot["renewal_quantity"] or 0)
 
 
 class _CodeVerdicts:

@@ -66,8 +66,10 @@ extension (`pyproject.toml` `[project.entry-points."swo.mpt.ext"]` ->
    built the plan for) differs from Adobe's current coterm date
    (`ValidatePlannedCotermDate`: an order still processing after the anniversary
    would otherwise apply the plan to the following year's renewal; a payload
-   without the date skips the check), then enables auto-renewal, stores the plan's discount codes and
-   confirms them with Adobe before it creates any net-new scheduled subscription
+   without the date skips the check), then enables auto-renewal, stores the plan's discount codes
+   (each codes update also sends the renewal quantity, because Adobe resets it to the current
+   quantity on an update that omits it: a planned increase already there, so the codes are
+   previewed at it, otherwise the quantity the subscription holds) and confirms them with Adobe before it creates any net-new scheduled subscription
    (`ValidateRenewalDiscountCodes`: Adobe validates codes only through
    `PREVIEW_RENEWAL`, so an automated preview judges the codes stored on the
    existing subscriptions and a line-item preview judges the net-new offers'
