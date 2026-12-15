@@ -1,4 +1,5 @@
 import datetime as dt
+import itertools
 from unittest.mock import ANY
 
 import pytest
@@ -29,7 +30,12 @@ from adobe_vipm.flows.constants import (
 from adobe_vipm.flows.context import Context
 from adobe_vipm.flows.fulfillment.transfer import CreateTransferSubscriptions
 from adobe_vipm.flows.utils import get_ordering_parameter
-from adobe_vipm.flows.validation.transfer import FetchTransferData, get_prices, validate_transfer
+from adobe_vipm.flows.validation.transfer import (
+    FetchTransferData,
+    add_lines_to_order,
+    get_prices,
+    validate_transfer,
+)
 
 pytestmark = pytest.mark.usefixtures("mock_adobe_config")
 
@@ -1787,4 +1793,165 @@ def test_create_transfer_subscription_agreement_without_subscriptions(
     assert (
         "No subscriptions found without deployment ID to be added to the main agreement"
         in caplog.text
+    )
+
+
+@freeze_time("2026-12-15")
+@pytest.mark.usefixtures("mock_get_agreement")
+def test_validate_transfer_lapsed_membership_adds_expired_items(
+    mocker,
+    mock_adobe_client,
+    mock_mpt_client,
+    order_factory,
+    items_factory,
+    transfer_order_parameters_factory,
+    adobe_preview_transfer_factory,
+    adobe_items_factory,
+):
+    mocker.patch(
+        "adobe_vipm.flows.validation.transfer.get_transfer_by_authorization_membership_or_customer",
+        return_value=None,
+    )
+    product_items = items_factory()
+    mocker.patch(
+        "adobe_vipm.flows.validation.transfer.get_product_items_by_skus",
+        return_value=product_items,
+    )
+    mocker.patch(
+        "adobe_vipm.flows.validation.transfer.get_prices_for_skus",
+        return_value={"65304578CA01A12": 33.04},
+    )
+    mock_adobe_client.preview_transfer.return_value = adobe_preview_transfer_factory(
+        items=adobe_items_factory(renewal_date="2026-11-29"),
+    )
+    order = order_factory(order_parameters=transfer_order_parameters_factory(), lines=[])
+
+    has_errors, validated_order = validate_transfer(mock_mpt_client, order)  # act
+
+    assert (has_errors, validated_order["lines"]) == (
+        False,
+        [{"item": product_items[0], "quantity": 170, "oldQuantity": 0, "price": {"unitPP": 33.04}}],
+    )
+
+
+@freeze_time("2026-12-15")
+@pytest.mark.usefixtures("mock_get_agreement")
+def test_validate_transfer_lapsed_membership_keeps_client_lines(
+    mocker,
+    mock_adobe_client,
+    mock_mpt_client,
+    order_factory,
+    items_factory,
+    lines_factory,
+    transfer_order_parameters_factory,
+    adobe_preview_transfer_factory,
+    adobe_items_factory,
+):
+    mocker.patch(
+        "adobe_vipm.flows.validation.transfer.get_transfer_by_authorization_membership_or_customer",
+        return_value=None,
+    )
+    mocker.patch(
+        "adobe_vipm.flows.validation.transfer.get_product_items_by_skus",
+        return_value=items_factory(),
+    )
+    mocked_get_prices_for_skus = mocker.patch(
+        "adobe_vipm.flows.validation.transfer.get_prices_for_skus", autospec=True
+    )
+    mock_adobe_client.preview_transfer.return_value = adobe_preview_transfer_factory(
+        items=adobe_items_factory(renewal_date="2026-11-29"),
+    )
+    client_lines = lines_factory(external_vendor_id="99999999CA", quantity=5)
+    order = order_factory(order_parameters=transfer_order_parameters_factory(), lines=client_lines)
+
+    has_errors, validated_order = validate_transfer(mock_mpt_client, order)  # act
+
+    assert (has_errors, validated_order["lines"], mocked_get_prices_for_skus.mock_calls) == (
+        False,
+        client_lines,
+        [],
+    )
+
+
+@pytest.mark.usefixtures("mock_get_agreement")
+def test_validate_transfer_reads_item_expiry_once_across_midnight(
+    mocker,
+    mock_adobe_client,
+    mock_mpt_client,
+    order_factory,
+    items_factory,
+    transfer_order_parameters_factory,
+    adobe_preview_transfer_factory,
+    adobe_items_factory,
+):
+    mocker.patch(
+        "adobe_vipm.flows.validation.transfer.get_transfer_by_authorization_membership_or_customer",
+        return_value=None,
+    )
+    product_items = items_factory()
+    mocker.patch(
+        "adobe_vipm.flows.validation.transfer.get_product_items_by_skus",
+        return_value=product_items,
+    )
+    mocker.patch(
+        "adobe_vipm.flows.validation.transfer.get_prices_for_skus",
+        return_value={"65304578CA01A12": 33.04},
+    )
+    mocked_dt = mocker.patch("adobe_vipm.flows.utils.subscription.dt")
+    mocked_dt.UTC = dt.UTC
+    mocked_dt.date.fromisoformat = dt.date.fromisoformat
+    mocked_dt.datetime.now.side_effect = itertools.chain(
+        [dt.datetime(2026, 12, 15, 23, 59, 59, tzinfo=dt.UTC)],
+        itertools.repeat(dt.datetime(2026, 12, 16, tzinfo=dt.UTC)),
+    )
+    mock_adobe_client.preview_transfer.return_value = adobe_preview_transfer_factory(
+        items=adobe_items_factory(renewal_date="2026-12-15"),
+    )
+    order = order_factory(order_parameters=transfer_order_parameters_factory(), lines=[])
+
+    has_errors, validated_order = validate_transfer(mock_mpt_client, order)  # act
+
+    assert (has_errors, validated_order["lines"]) == (
+        False,
+        [{"item": product_items[0], "quantity": 170, "oldQuantity": 0, "price": {"unitPP": 33.04}}],
+    )
+
+
+def test_add_lines_to_order_transferred_reads_item_expiry_once_across_midnight(
+    mocker,
+    mock_mpt_client,
+    order_factory,
+    items_factory,
+    adobe_subscription_factory,
+):
+    product_items = items_factory()
+    mocker.patch(
+        "adobe_vipm.flows.validation.transfer.get_product_items_by_skus",
+        return_value=product_items,
+    )
+    mocker.patch(
+        "adobe_vipm.flows.validation.transfer.get_prices_for_skus",
+        return_value={"65304578CA01A12": 33.04},
+    )
+    mocked_dt = mocker.patch("adobe_vipm.flows.utils.subscription.dt")
+    mocked_dt.UTC = dt.UTC
+    mocked_dt.date.fromisoformat = dt.date.fromisoformat
+    mocked_dt.datetime.now.side_effect = itertools.chain(
+        [dt.datetime(2026, 12, 15, 23, 59, 59, tzinfo=dt.UTC)],
+        itertools.repeat(dt.datetime(2026, 12, 16, tzinfo=dt.UTC)),
+    )
+    order = order_factory(lines=[])
+
+    has_errors, validated_order = add_lines_to_order(
+        mock_mpt_client,
+        order,
+        [adobe_subscription_factory(renewal_date="2026-12-15")],
+        {},
+        Param.CURRENT_QUANTITY.value,
+        is_transferred=True,
+    )  # act
+
+    assert (has_errors, validated_order["lines"]) == (
+        False,
+        [{"item": product_items[0], "quantity": 10, "oldQuantity": 0, "price": {"unitPP": 33.04}}],
     )

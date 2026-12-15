@@ -27,6 +27,7 @@ from adobe_vipm.flows.constants import (
     ERR_ADOBE_MEMBERSHIP_ID,
     ERR_ADOBE_MEMBERSHIP_NOT_FOUND,
     ERR_DUE_DATE_REACHED,
+    ERR_LAPSED_GLOBAL_CUSTOMER_REVIVAL,
     ERR_MEMBERSHIP_HAS_BEEN_TRANSFERED,
     ERR_MEMBERSHIP_ITEMS_DONT_MATCH,
     ERR_UNEXPECTED_ADOBE_ERROR_STATUS,
@@ -40,23 +41,45 @@ from adobe_vipm.flows.constants import (
 )
 from adobe_vipm.flows.context import Context
 from adobe_vipm.flows.fulfillment import fulfill_order
+from adobe_vipm.flows.fulfillment.shared import (
+    CheckManualRenewalSubscriptions,
+    CompleteOrder,
+    CreateOrUpdateAssets,
+    CreateOrUpdateSubscriptions,
+    GetPreviewOrder,
+    NullifyFlexDiscountParam,
+    PreviewRenewalOrders,
+    SetOrUpdateCotermDate,
+    SubmitNewOrder,
+    SubmitRenewalOrders,
+    SyncAgreement,
+    UpdateAgreementParamsVisibility,
+)
 from adobe_vipm.flows.fulfillment.transfer import (
+    CheckLapsedMembershipTransfer,
     HandleMigratedTransfer,
+    SaveLapsedMembershipCustomer,
     SyncGCMainAgreement,
     UpdateTransferStatus,
     ValidateGCMainAgreement,
     ValidateTransfer,
     are_deployments_already_synchronized,
     build_customer_deployments_from_airtable,
+    fulfill_lapsed_membership_transfer,
+    is_lapsed_membership,
 )
+from adobe_vipm.flows.helpers import UpdatePrices
 from adobe_vipm.flows.utils import (
     get_ordering_parameter,
     set_ordering_parameter_error,
     split_phone_number,
 )
 from adobe_vipm.flows.utils.date import reset_due_date
-from adobe_vipm.flows.utils.order import reset_order_error
-from adobe_vipm.flows.utils.parameter import reset_ordering_parameters_error
+from adobe_vipm.flows.utils.order import get_adobe_order_id, reset_order_error
+from adobe_vipm.flows.utils.parameter import (
+    get_adobe_order_ids_created_parameter,
+    reset_ordering_parameters_error,
+)
 
 pytestmark = pytest.mark.usefixtures("mock_adobe_config")
 
@@ -64,6 +87,46 @@ pytestmark = pytest.mark.usefixtures("mock_adobe_config")
 @pytest.fixture(autouse=True)
 def send_gc_mpt_notification(mocker):
     return mocker.patch("adobe_vipm.flows.fulfillment.transfer.send_gc_mpt_notification", spec=True)
+
+
+@pytest.fixture
+def lapsed_adobe_items(adobe_items_factory):
+    return adobe_items_factory(offer_id="30003168CB04A12", quantity=300, renewal_date="2026-11-29")
+
+
+@pytest.fixture
+def lapsed_transfer_order(order_factory, transfer_order_parameters_factory):
+    return order_factory(
+        order_parameters=transfer_order_parameters_factory(adobe_order_ids="a-transfer-id"),
+        external_ids={"vendor": "a-transfer-id"},
+    )
+
+
+@pytest.fixture
+def mock_fulfill_lapsed_membership_transfer(mocker):
+    return mocker.patch(
+        "adobe_vipm.flows.fulfillment.transfer.fulfill_lapsed_membership_transfer",
+        autospec=True,
+    )
+
+
+@pytest.fixture
+def mock_lapsed_revival_flow(mocker, mock_adobe_client, agreement, adobe_customer_factory):
+    mocker.patch(
+        "adobe_vipm.flows.fulfillment.transfer.get_transfer_by_authorization_membership_or_customer",
+        return_value=None,
+    )
+    mocker.patch("adobe_vipm.flows.fulfillment.transfer.get_gc_main_agreement", return_value=None)
+    mocker.patch(
+        "adobe_vipm.flows.fulfillment.transfer.get_gc_agreement_deployments_by_main_agreement",
+        return_value=None,
+    )
+    mocker.patch("adobe_vipm.flows.helpers.get_agreement", return_value=agreement)
+    mocker.patch("adobe_vipm.flows.fulfillment.transfer.update_order", autospec=True)
+    mocker.patch("adobe_vipm.flows.fulfillment.shared.update_agreement", autospec=True)
+    mock_adobe_client.get_customer.return_value = adobe_customer_factory()
+    mock_adobe_client.get_subscriptions.return_value = {"items": []}
+    return mocker.patch("adobe_vipm.flows.fulfillment.shared.update_order", autospec=True)
 
 
 @freeze_time("2024-01-01")
@@ -110,8 +173,12 @@ def test_transfer(
     )
     adobe_transfer_preview = adobe_preview_transfer_factory(
         items=[
-            adobe_items_factory()[0],
-            adobe_items_factory(offer_id="99999999CA01A12", subscription_id="one-time-sub-id")[0],
+            adobe_items_factory(renewal_date=dt.datetime.now(tz=dt.UTC).date().isoformat())[0],
+            adobe_items_factory(
+                offer_id="99999999CA01A12",
+                subscription_id="one-time-sub-id",
+                renewal_date=dt.datetime.now(tz=dt.UTC).date().isoformat(),
+            )[0],
         ],
     )
     adobe_customer = adobe_customer_factory()
@@ -1198,8 +1265,12 @@ def test_transfer_with_no_profile_address(
     )
     adobe_transfer_preview = adobe_preview_transfer_factory(
         items=[
-            adobe_items_factory()[0],
-            adobe_items_factory(offer_id="99999999CA01A12", subscription_id="one-time-sub-id")[0],
+            adobe_items_factory(renewal_date=dt.datetime.now(tz=dt.UTC).date().isoformat())[0],
+            adobe_items_factory(
+                offer_id="99999999CA01A12",
+                subscription_id="one-time-sub-id",
+                renewal_date=dt.datetime.now(tz=dt.UTC).date().isoformat(),
+            )[0],
         ],
     )
     adobe_customer = adobe_customer_factory(company_profile_address_exists=False)
@@ -2021,7 +2092,9 @@ def test_transfer_items_mismatch(
     )
     mocker.patch("adobe_vipm.flows.helpers.get_agreement", return_value=agreement)
     adobe_transfer_preview = adobe_preview_transfer_factory(
-        items=adobe_items_factory(offer_id="99999999CA01A12"),
+        items=adobe_items_factory(
+            offer_id="99999999CA01A12", renewal_date=dt.datetime.now(tz=dt.UTC).date().isoformat()
+        ),
     )
     mock_adobe_client.preview_transfer.return_value = adobe_transfer_preview
     mocker.patch(
@@ -4682,8 +4755,12 @@ def test_transfer_gc_account_all_deployments_created(
     )
     adobe_transfer_preview = adobe_preview_transfer_factory(
         items=[
-            adobe_items_factory()[0],
-            adobe_items_factory(offer_id="99999999CA01A12", subscription_id="one-time-sub-id")[0],
+            adobe_items_factory(renewal_date=dt.datetime.now(tz=dt.UTC).date().isoformat())[0],
+            adobe_items_factory(
+                offer_id="99999999CA01A12",
+                subscription_id="one-time-sub-id",
+                renewal_date=dt.datetime.now(tz=dt.UTC).date().isoformat(),
+            )[0],
         ],
     )
     adobe_customer = adobe_customer_factory(global_sales_enabled=True)
@@ -5610,8 +5687,12 @@ def test_transfer_gc_account_no_deployments(
     )
     adobe_transfer_preview = adobe_preview_transfer_factory(
         items=[
-            adobe_items_factory()[0],
-            adobe_items_factory(offer_id="99999999CA01A12", subscription_id="one-time-sub-id")[0],
+            adobe_items_factory(renewal_date=dt.datetime.now(tz=dt.UTC).date().isoformat())[0],
+            adobe_items_factory(
+                offer_id="99999999CA01A12",
+                subscription_id="one-time-sub-id",
+                renewal_date=dt.datetime.now(tz=dt.UTC).date().isoformat(),
+            )[0],
         ],
     )
     adobe_customer = adobe_customer_factory(global_sales_enabled=True)
@@ -7429,8 +7510,12 @@ def test_transfer_gc_account_no_deployments_gc_parameters_updated(
     )
     adobe_transfer_preview = adobe_preview_transfer_factory(
         items=[
-            adobe_items_factory()[0],
-            adobe_items_factory(offer_id="99999999CA01A12", subscription_id="one-time-sub-id")[0],
+            adobe_items_factory(renewal_date=dt.datetime.now(tz=dt.UTC).date().isoformat())[0],
+            adobe_items_factory(
+                offer_id="99999999CA01A12",
+                subscription_id="one-time-sub-id",
+                renewal_date=dt.datetime.now(tz=dt.UTC).date().isoformat(),
+            )[0],
         ],
     )
     adobe_customer = adobe_customer_factory(global_sales_enabled=True)
@@ -8670,8 +8755,12 @@ def test_transfer_lga_product_with_lga_agency_type(
     )
     adobe_transfer_preview = adobe_preview_transfer_factory(
         items=[
-            adobe_items_factory()[0],
-            adobe_items_factory(offer_id="99999999CA01A12", subscription_id="one-time-sub-id")[0],
+            adobe_items_factory(renewal_date=dt.datetime.now(tz=dt.UTC).date().isoformat())[0],
+            adobe_items_factory(
+                offer_id="99999999CA01A12",
+                subscription_id="one-time-sub-id",
+                renewal_date=dt.datetime.now(tz=dt.UTC).date().isoformat(),
+            )[0],
         ],
     )
     adobe_transfer_preview["benefits"] = [{"type": "LARGE_GOVERNMENT_AGENCY", "status": None}]
@@ -9577,4 +9666,438 @@ def test_transfer_lga_product_with_lga_agency_type(
         [order["agreement"]["id"]],
         dry_run=False,
         sync_prices=False,
+    )
+
+
+@freeze_time("2026-12-15")
+@pytest.mark.parametrize(
+    ("renewal_dates", "expected"),
+    [
+        ([], False),
+        (["2026-11-29"], True),
+        (["2026-11-29", "2026-12-15"], False),
+    ],
+)
+def test_is_lapsed_membership(adobe_items_factory, renewal_dates, expected):
+    adobe_items = [
+        adobe_items_factory(line_number=index, renewal_date=renewal_date)[0]
+        for index, renewal_date in enumerate(renewal_dates, start=1)
+    ]
+
+    result = is_lapsed_membership(adobe_items)
+
+    assert result is expected
+
+
+@freeze_time("2026-12-15")
+def test_fulfill_transfer_order_lapsed_membership_submits_transfer_for_revival(
+    mocker,
+    mock_adobe_client,
+    mock_mpt_client,
+    agreement,
+    order_factory,
+    transfer_order_parameters_factory,
+    adobe_preview_transfer_factory,
+    adobe_transfer_factory,
+    lapsed_adobe_items,
+):
+    mocker.patch(
+        "adobe_vipm.flows.fulfillment.transfer.get_transfer_by_authorization_membership_or_customer",
+        return_value=None,
+    )
+    mocker.patch("adobe_vipm.flows.fulfillment.transfer.get_gc_main_agreement", return_value=None)
+    mocker.patch(
+        "adobe_vipm.flows.fulfillment.transfer.get_gc_agreement_deployments_by_main_agreement",
+        return_value=None,
+    )
+    mocker.patch("adobe_vipm.flows.helpers.get_agreement", return_value=agreement)
+    mocked_fail_order = mocker.patch("adobe_vipm.flows.fulfillment.shared.fail_order")
+    mock_adobe_client.preview_transfer.return_value = adobe_preview_transfer_factory(
+        items=lapsed_adobe_items,
+    )
+    mock_adobe_client.create_transfer.return_value = adobe_transfer_factory()
+    mock_adobe_client.get_transfer.return_value = adobe_transfer_factory()
+    order = order_factory(order_parameters=transfer_order_parameters_factory())
+
+    fulfill_order(mock_mpt_client, order)  # act
+
+    assert mock_adobe_client.get_transfer.mock_calls == [
+        call(order["authorization"]["id"], "a-membership-id", "a-transfer-id")
+    ]
+    mocked_fail_order.assert_not_called()
+
+
+@freeze_time("2026-12-15")
+def test_validate_transfer_lapsed_membership_saves_transfer_for_revival(
+    mocker,
+    mock_adobe_client,
+    mock_mpt_client,
+    mock_next_step,
+    order_factory,
+    transfer_order_parameters_factory,
+    adobe_preview_transfer_factory,
+    adobe_transfer_factory,
+    lapsed_adobe_items,
+    mock_fulfill_lapsed_membership_transfer,
+):
+    mocked_update_order = mocker.patch(
+        "adobe_vipm.flows.fulfillment.transfer.update_order", autospec=True
+    )
+    mock_adobe_client.preview_transfer.return_value = adobe_preview_transfer_factory(
+        items=lapsed_adobe_items,
+    )
+    mock_adobe_client.create_transfer.return_value = adobe_transfer_factory()
+    order = order_factory(order_parameters=transfer_order_parameters_factory())
+    context = Context(order=order, membership_id="a-membership-id")
+
+    ValidateTransfer()(mock_mpt_client, context, mock_next_step)  # act
+
+    assert (
+        get_adobe_order_id(context.order),
+        get_adobe_order_ids_created_parameter(context.order),
+        mocked_update_order.mock_calls,
+        mock_fulfill_lapsed_membership_transfer.mock_calls,
+        mock_next_step.mock_calls,
+    ) == (
+        "a-transfer-id",
+        ["a-transfer-id"],
+        [
+            call(
+                mock_mpt_client,
+                order["id"],
+                externalIds=context.order["externalIds"],
+                parameters=context.order["parameters"],
+            )
+        ],
+        [call(mock_mpt_client, context)],
+        [],
+    )
+
+
+def test_validate_transfer_revival_in_progress(
+    mock_adobe_client,
+    mock_mpt_client,
+    mock_next_step,
+    lapsed_transfer_order,
+    mock_fulfill_lapsed_membership_transfer,
+):
+    context = Context(order=lapsed_transfer_order, membership_id="a-membership-id")
+
+    ValidateTransfer()(mock_mpt_client, context, mock_next_step)  # act
+
+    assert (
+        mock_fulfill_lapsed_membership_transfer.mock_calls,
+        mock_adobe_client.preview_transfer.mock_calls,
+        mock_next_step.mock_calls,
+    ) == ([call(mock_mpt_client, context)], [], [])
+
+
+def test_check_lapsed_membership_transfer_still_processing(
+    mocker,
+    mock_adobe_client,
+    mock_mpt_client,
+    mock_next_step,
+    lapsed_transfer_order,
+    adobe_transfer_factory,
+):
+    mocked_handle_retries = mocker.patch(
+        "adobe_vipm.flows.fulfillment.transfer.handle_retries", autospec=True
+    )
+    mock_adobe_client.get_transfer.return_value = adobe_transfer_factory()
+    context = Context(order=lapsed_transfer_order, membership_id="a-membership-id")
+
+    CheckLapsedMembershipTransfer()(mock_mpt_client, context, mock_next_step)  # act
+
+    assert (mocked_handle_retries.mock_calls, mock_next_step.mock_calls) == (
+        [call(mock_mpt_client, lapsed_transfer_order, "a-transfer-id")],
+        [],
+    )
+
+
+@pytest.mark.parametrize(
+    ("adobe_new_order_id", "expected_adobe_new_order_id"),
+    [
+        (None, ""),
+        ("a-transfer-id", ""),
+        ("a-new-order-id", "a-new-order-id"),
+    ],
+)
+def test_check_lapsed_membership_transfer_completed(
+    mock_adobe_client,
+    mock_mpt_client,
+    mock_next_step,
+    lapsed_transfer_order,
+    adobe_transfer_factory,
+    adobe_new_order_id,
+    expected_adobe_new_order_id,
+):
+    adobe_transfer = adobe_transfer_factory(status=AdobeOrderStatus.COMPLETE.value)
+    mock_adobe_client.get_transfer.return_value = adobe_transfer
+    context = Context(
+        order=lapsed_transfer_order,
+        authorization_id="AUT-1234-4567",
+        membership_id="a-membership-id",
+        adobe_new_order_id=adobe_new_order_id,
+    )
+
+    CheckLapsedMembershipTransfer()(mock_mpt_client, context, mock_next_step)  # act
+
+    assert (
+        context.adobe_transfer_order,
+        context.adobe_new_order_id,
+        mock_adobe_client.get_transfer.mock_calls,
+        mock_next_step.mock_calls,
+    ) == (
+        adobe_transfer,
+        expected_adobe_new_order_id,
+        [call("AUT-1234-4567", "a-membership-id", "a-transfer-id")],
+        [call(mock_mpt_client, context)],
+    )
+
+
+def test_save_lapsed_membership_customer(
+    mocker,
+    mock_adobe_client,
+    mock_mpt_client,
+    mock_next_step,
+    lapsed_transfer_order,
+    adobe_transfer_factory,
+    adobe_customer_factory,
+):
+    adobe_customer = adobe_customer_factory(customer_id="a-customer-id")
+    mock_adobe_client.get_customer.return_value = adobe_customer
+    mocked_save_customer_data = mocker.patch(
+        "adobe_vipm.flows.fulfillment.transfer.save_adobe_order_id_and_customer_data",
+        autospec=True,
+    )
+    context = Context(
+        order=lapsed_transfer_order,
+        authorization_id="AUT-1234-4567",
+        adobe_new_order_id="",
+        adobe_transfer_order=adobe_transfer_factory(customer_id="a-customer-id"),
+    )
+
+    SaveLapsedMembershipCustomer()(mock_mpt_client, context, mock_next_step)  # act
+
+    assert (
+        context.adobe_customer_id,
+        context.adobe_customer,
+        context.order,
+        mock_adobe_client.get_customer.mock_calls,
+        mocked_save_customer_data.mock_calls,
+        mock_next_step.mock_calls,
+    ) == (
+        "a-customer-id",
+        adobe_customer,
+        mocked_save_customer_data.return_value,
+        [call("AUT-1234-4567", "a-customer-id")],
+        [call(mock_mpt_client, lapsed_transfer_order, "", adobe_customer)],
+        [call(mock_mpt_client, context)],
+    )
+
+
+def test_fulfill_lapsed_membership_transfer(mocker, mock_mpt_client, lapsed_transfer_order):
+    mocked_pipeline_ctor = mocker.patch(
+        "adobe_vipm.flows.fulfillment.transfer.Pipeline", autospec=True
+    )
+    context = Context(order=lapsed_transfer_order)
+
+    fulfill_lapsed_membership_transfer(mock_mpt_client, context)  # act
+
+    assert (
+        [type(step) for step in mocked_pipeline_ctor.call_args.args],
+        mocked_pipeline_ctor.return_value.run.mock_calls,
+    ) == (
+        [
+            CheckLapsedMembershipTransfer,
+            SaveLapsedMembershipCustomer,
+            CheckManualRenewalSubscriptions,
+            GetPreviewOrder,
+            UpdatePrices,
+            PreviewRenewalOrders,
+            SubmitRenewalOrders,
+            SubmitNewOrder,
+            CreateOrUpdateAssets,
+            CreateOrUpdateSubscriptions,
+            SetOrUpdateCotermDate,
+            UpdateAgreementParamsVisibility,
+            CompleteOrder,
+            NullifyFlexDiscountParam,
+            SyncAgreement,
+        ],
+        [call(mock_mpt_client, context)],
+    )
+
+
+@pytest.mark.parametrize(
+    ("global_sales_enabled", "deployment_id"),
+    [(True, None), (False, "a-deployment-id")],
+)
+def test_save_lapsed_membership_customer_global_customer(
+    mocker,
+    mock_adobe_client,
+    mock_mpt_client,
+    mock_next_step,
+    lapsed_transfer_order,
+    adobe_transfer_factory,
+    adobe_items_factory,
+    adobe_customer_factory,
+    global_sales_enabled,
+    deployment_id,
+):
+    mock_adobe_client.get_customer.return_value = adobe_customer_factory(
+        global_sales_enabled=global_sales_enabled
+    )
+    mocked_switch_to_failed = mocker.patch(
+        "adobe_vipm.flows.fulfillment.transfer.switch_order_to_failed", autospec=True
+    )
+    mocked_save_customer_data = mocker.patch(
+        "adobe_vipm.flows.fulfillment.transfer.save_adobe_order_id_and_customer_data",
+        autospec=True,
+    )
+    context = Context(
+        order=lapsed_transfer_order,
+        authorization_id="AUT-1234-4567",
+        adobe_transfer_order=adobe_transfer_factory(
+            customer_id="a-client-id",
+            items=adobe_items_factory(deployment_id=deployment_id),
+        ),
+    )
+
+    SaveLapsedMembershipCustomer()(mock_mpt_client, context, mock_next_step)  # act
+
+    assert (
+        mocked_switch_to_failed.mock_calls,
+        mocked_save_customer_data.mock_calls,
+        mock_next_step.mock_calls,
+    ) == (
+        [
+            call(
+                mock_mpt_client,
+                lapsed_transfer_order,
+                ERR_LAPSED_GLOBAL_CUSTOMER_REVIVAL.to_dict(),
+            )
+        ],
+        [],
+        [],
+    )
+
+
+@freeze_time("2026-12-15")
+def test_fulfill_transfer_order_lapsed_membership_transferred_submits_new_order(
+    mock_adobe_client,
+    mock_mpt_client,
+    order_factory,
+    transfer_order_parameters_factory,
+    adobe_preview_transfer_factory,
+    adobe_transfer_factory,
+    adobe_order_factory,
+    lapsed_adobe_items,
+    mock_lapsed_revival_flow,
+):
+    mock_adobe_client.preview_transfer.return_value = adobe_preview_transfer_factory(
+        items=lapsed_adobe_items,
+    )
+    mock_adobe_client.create_transfer.return_value = adobe_transfer_factory()
+    mock_adobe_client.get_transfer.return_value = adobe_transfer_factory(
+        customer_id="a-client-id",
+        status=AdobeOrderStatus.COMPLETE.value,
+        items=lapsed_adobe_items,
+    )
+    mock_adobe_client.create_preview_order.return_value = adobe_order_factory(ORDER_TYPE_PREVIEW)
+    mock_adobe_client.create_new_order.return_value = adobe_order_factory(
+        ORDER_TYPE_NEW, order_id="a-new-order-id", status=AdobeOrderStatus.OPEN.value
+    )
+    order = order_factory(order_parameters=transfer_order_parameters_factory())
+
+    fulfill_order(mock_mpt_client, order)  # act
+
+    saved_order = mock_lapsed_revival_flow.call_args.kwargs
+    assert (
+        [
+            update.kwargs["externalIds"]["vendor"]
+            for update in mock_lapsed_revival_flow.mock_calls
+            if "externalIds" in update.kwargs
+        ],
+        len(mock_adobe_client.create_transfer.mock_calls),
+        len(mock_adobe_client.create_new_order.mock_calls),
+        saved_order["externalIds"]["vendor"],
+        get_adobe_order_ids_created_parameter({"parameters": saved_order["parameters"]}),
+    ) == (
+        ["", "a-new-order-id"],
+        1,
+        1,
+        "a-new-order-id",
+        ["a-transfer-id", "a-new-order-id"],
+    )
+
+
+@freeze_time("2026-12-15")
+def test_fulfill_transfer_order_lapsed_membership_resumed_completes_order(
+    mocker,
+    mock_adobe_client,
+    mock_mpt_client,
+    order_factory,
+    transfer_order_parameters_factory,
+    fulfillment_parameters_factory,
+    adobe_transfer_factory,
+    adobe_order_factory,
+    adobe_items_factory,
+    adobe_subscription_factory,
+    subscriptions_factory,
+    items_factory,
+    lapsed_adobe_items,
+    mock_lapsed_revival_flow,
+):
+    mock_adobe_client.get_transfer.return_value = adobe_transfer_factory(
+        customer_id="a-client-id",
+        status=AdobeOrderStatus.COMPLETE.value,
+        items=lapsed_adobe_items,
+    )
+    new_order = adobe_order_factory(
+        ORDER_TYPE_NEW,
+        order_id="a-new-order-id",
+        status=AdobeOrderStatus.COMPLETE.value,
+        items=adobe_items_factory(subscription_id="a-sub-id"),
+    )
+    mock_adobe_client.get_order.return_value = new_order
+    mock_adobe_client.get_subscription.return_value = adobe_subscription_factory()
+    mocker.patch(
+        "adobe_vipm.flows.fulfillment.shared.create_subscription",
+        return_value=subscriptions_factory()[0],
+    )
+    mocker.patch(
+        "adobe_vipm.flows.fulfillment.shared.get_product_template_or_default",
+        return_value={"id": "TPL-1111"},
+    )
+    mocked_complete_order = mocker.patch(
+        "adobe_vipm.flows.fulfillment.shared.complete_order", autospec=True
+    )
+    mocker.patch("adobe_vipm.flows.fulfillment.shared.sync_agreements_by_agreement_ids")
+    mocker.patch(
+        "adobe_vipm.flows.utils.order.get_product_onetime_items_by_ids",
+        return_value=items_factory(item_id=2, external_vendor_id="99999999CA"),
+    )
+    order = order_factory(
+        order_parameters=transfer_order_parameters_factory(
+            adobe_order_ids="a-transfer-id,a-new-order-id"
+        ),
+        fulfillment_parameters=fulfillment_parameters_factory(customer_id="a-client-id"),
+        external_ids={"vendor": "a-new-order-id"},
+    )
+
+    fulfill_order(mock_mpt_client, order)  # act
+
+    assert (
+        mock_adobe_client.preview_transfer.mock_calls,
+        mock_adobe_client.create_transfer.mock_calls,
+        mock_adobe_client.create_new_order.mock_calls,
+        mock_adobe_client.get_order.mock_calls,
+        mocked_complete_order.call_count,
+    ) == (
+        [],
+        [],
+        [],
+        [call(order["authorization"]["id"], "a-client-id", "a-new-order-id")],
+        1,
     )

@@ -2,6 +2,7 @@ import datetime as dt
 import logging
 from typing import Any
 
+from mpt_extension_sdk.mpt_http.base import MPTClient
 from mpt_extension_sdk.mpt_http.mpt import get_agreement, get_product_items_by_skus
 
 from adobe_vipm.adobe.client import get_adobe_client
@@ -39,7 +40,6 @@ from adobe_vipm.flows.helpers import (
 )
 from adobe_vipm.flows.pipeline import Pipeline, Step
 from adobe_vipm.flows.utils import (
-    are_all_transferring_items_expired,
     exclude_items_with_deployment_id,
     exclude_subscriptions_with_deployment_id,
     get_adobe_membership_id,
@@ -142,13 +142,13 @@ def _update_order_lines(
 
 
 def add_lines_to_order(
-    mpt_client,
+    mpt_client: MPTClient,
     order: dict,
     adobe_items: list[dict],
     commitment: dict,
     quantity_field: str,
     *,
-    is_transferred=False,
+    is_transferred: bool = False,
 ) -> tuple[bool, dict]:
     """
     Add the lines that belongs to the provided Adobe VIP membership to the current order.
@@ -173,22 +173,22 @@ def add_lines_to_order(
 
     if adobe_items:
         items = _get_items(adobe_items, mpt_client, order)
-        if is_transferred:
-            if are_all_transferring_items_expired(adobe_items):
-                # If the order already has items and all the items on Adobe to be migrated are
-                # expired, the user can add, edit or delete the expired subscriptions
-                if len(order["lines"]):
-                    return False, order
-
-            else:
-                adobe_items, order, order_error = _fail_validation_if_items_updated(
-                    adobe_items,
-                    order,
-                    quantity_field,
-                    order_error=order_error,
-                )
+        active_items = [item for item in adobe_items if not is_transferring_item_expired(item)]
+        are_all_items_expired = not active_items
+        if are_all_items_expired:
+            # If the order already has items and all the items on Adobe to be migrated are
+            # expired, the user can add, edit or delete the expired subscriptions
+            if len(order["lines"]):
+                return False, order
+        elif is_transferred:
+            adobe_items, order, order_error = _fail_validation_if_items_updated(
+                active_items,
+                order,
+                quantity_field,
+                order_error=order_error,
+            )
         else:
-            adobe_items = [item for item in adobe_items if not is_transferring_item_expired(item)]
+            adobe_items = active_items
 
     if not adobe_items:
         return _handle_empty_adobe_items(order)
@@ -245,22 +245,18 @@ def _get_updated_order_lines(
 
 
 def _fail_validation_if_items_updated(
-    adobe_items: list[dict],
+    active_items: list[dict],
     order: dict,
     quantity_field: str,
     *,
     order_error: bool,
 ) -> tuple[list[dict], dict, bool]:
-    # remove expired items from adobe items
-    non_expired_items = [item for item in adobe_items if not is_transferring_item_expired(item)]
     # If the order items has been updated, the validation order will fail
-    if len(order["lines"]) and has_order_line_updated(
-        order["lines"], non_expired_items, quantity_field
-    ):
+    if len(order["lines"]) and has_order_line_updated(order["lines"], active_items, quantity_field):
         order_error = True
         order = set_order_error(order, ERR_UPDATING_TRANSFER_ITEMS.to_dict())
 
-    return non_expired_items, order, order_error
+    return active_items, order, order_error
 
 
 def _get_items(
