@@ -105,8 +105,8 @@ def get_contact(contact: dict, country: str) -> dict:
         Mapped dictionary of the Adobe contact following MPT Contact type parameter format.
     """
     return {
-        "firstName": sanitize_first_last_name(contact.get("firstName", "")),
-        "lastName": sanitize_first_last_name(contact.get("lastName", "")),
+        "firstName": sanitize_first_last_name(contact.get("firstName") or ""),
+        "lastName": sanitize_first_last_name(contact.get("lastName") or ""),
         "email": contact.get("email", ""),
         "phone": split_phone_number(contact.get("phoneNumber"), country),
     }
