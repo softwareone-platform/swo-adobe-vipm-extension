@@ -7,10 +7,13 @@ processing.
 
 import logging
 
+from mpt_extension_sdk.mpt_http.base import MPTClient
+
 from adobe_vipm.adobe.client import get_adobe_client
 from adobe_vipm.adobe.errors import AdobeError, SubscriptionUpdateError
 from adobe_vipm.flows.constants import (
     ERR_ADOBE_SUBSCRIPTION_UPDATE_ERROR,
+    ERR_AUTO_RENEWAL_NOT_SUPPORTED,
 )
 from adobe_vipm.flows.context import Context
 from adobe_vipm.flows.fulfillment.shared import (
@@ -25,13 +28,14 @@ from adobe_vipm.flows.fulfillment.shared import (
     switch_order_to_failed,
 )
 from adobe_vipm.flows.helpers import SetupContext
-from adobe_vipm.flows.pipeline import Pipeline, Step
+from adobe_vipm.flows.pipeline import NextStep, Pipeline, Step
 from adobe_vipm.flows.utils import notify_not_updated_subscriptions
+from adobe_vipm.flows.utils.auto_renewal import get_auto_renewal_unsupported_items
 
 logger = logging.getLogger(__name__)
 
 
-def fulfill_configuration_order(client, order):
+def fulfill_configuration_order(client: MPTClient, order: dict) -> None:
     """
     Fulfills a configuration order.
 
@@ -49,6 +53,7 @@ def fulfill_configuration_order(client, order):
         SetupDueDate(),
         SetOrUpdateCotermDate(),
         ValidateRenewalWindow(),
+        RejectUnsupportedAutoRenewal(),
         SubscriptionUpdateAutoRenewal(),
         CompleteOrder(template_name),
         SetSubscriptionTemplate(),
@@ -57,6 +62,39 @@ def fulfill_configuration_order(client, order):
 
     context = Context(order=order)
     pipeline.run(client, context)
+
+
+class RejectUnsupportedAutoRenewal(Step):
+    """
+    Fail the order before any Adobe update when it turns on auto-renewal Adobe cannot apply.
+
+    Which items are affected is decided by ``get_auto_renewal_unsupported_items``. The
+    order fails with the same error as at validation, without an alert, because nothing
+    was sent to Adobe.
+    """
+
+    def __call__(self, client: MPTClient, context: Context, next_step: NextStep) -> None:
+        """Fail the order when it turns auto-renewal on for an unsupported item."""
+        unsupported_items = get_auto_renewal_unsupported_items(
+            context.order,
+            context.authorization_id,
+            context.adobe_customer_id,
+            context.market_segment,
+        )
+        if unsupported_items:
+            logger.info(
+                "%s: auto-renewal is not supported for %s",
+                context,
+                unsupported_items,
+            )
+            switch_order_to_failed(
+                client,
+                context.order,
+                ERR_AUTO_RENEWAL_NOT_SUPPORTED.to_dict(items=", ".join(unsupported_items)),
+            )
+            return
+
+        next_step(client, context)
 
 
 class SubscriptionUpdateAutoRenewal(Step):

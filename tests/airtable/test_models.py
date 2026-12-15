@@ -1306,6 +1306,36 @@ def test_get_adobe_product_by_marketplace_sku(mocker, mock_get_sku_adobe_mapping
     assert result.is_valid_3yc_type()
 
 
+@pytest.mark.parametrize(
+    ("record_fields", "expected_auto_renew_supported"),
+    [
+        ({"auto_renew_supported": True}, True),
+        ({}, False),
+    ],
+)
+def test_adobe_product_mapping_auto_renew_supported(
+    requests_mocker, record_fields, expected_auto_renew_supported
+):
+    base_info = AirTableBaseInfo(api_key="api-key", base_id="base-id")
+    adobe_product_mapping_model = get_sku_adobe_mapping_model(base_info)
+    requests_mocker.get(
+        "https://api.airtable.com/v0/base-id/SKU%20Mapping",
+        json={
+            "records": [
+                {
+                    "id": "rec123",
+                    "createdTime": "2024-01-01T00:00:00.000Z",
+                    "fields": {"vendor_external_id": "30012480CC", **record_fields},
+                }
+            ]
+        },
+    )
+
+    result = adobe_product_mapping_model.from_short_id("30012480CC", "COM")
+
+    assert result.auto_renew_supported is expected_auto_renew_supported
+
+
 def test_adobe_product_mapping_retry_strategy_configured():
     base_info = AirTableBaseInfo(api_key="api-key", base_id="base-id")
 
