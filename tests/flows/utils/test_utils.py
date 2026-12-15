@@ -5,6 +5,7 @@ from freezegun import freeze_time
 
 from adobe_vipm.adobe.constants import AdobeSubscriptionStatus
 from adobe_vipm.flows.utils import (
+    get_contact,
     get_customer_consumables_discount_level,
     get_customer_licenses_discount_level,
     get_offer_id_at_customer_level,
@@ -238,6 +239,19 @@ def test_split_phone_number_no_number():
     result = split_phone_number("", "US")
 
     assert result is None
+
+
+def test_get_contact_without_names_takes_empty_names():
+    contact = {"firstName": None, "lastName": None, "email": "JOHN.SMITH@EXAMPLE.COM"}
+
+    result = get_contact(contact, "DE")
+
+    assert result == {
+        "firstName": "",
+        "lastName": "",
+        "email": "JOHN.SMITH@EXAMPLE.COM",
+        "phone": None,
+    }
 
 
 # TODO: rewrite with parametrize
