@@ -520,6 +520,12 @@ ERR_ADOBE_ACCOUNT_COMPLIANCE_BLOCK = ValidationError(
     "program. Please contact your SoftwareOne representative.",
 )
 
+ERR_AUTO_RENEWAL_NOT_SUPPORTED = ValidationError(
+    "VIPM0061",
+    "Auto-renewal cannot be turned on for {items}: Adobe does not support auto-renewal "
+    "for these items. Please keep auto-renewal off for them.",
+)
+
 ERR_EARLY_RENEWAL_IN_PROGRESS = ValidationError(
     "VIPM0051",
     "An early renewal has already been placed for this agreement, so Change, "
