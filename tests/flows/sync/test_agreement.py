@@ -1909,6 +1909,236 @@ def test_resolve_contact_parameter_match_no_changes_returns_none(
     assert result is None
 
 
+@pytest.fixture
+def adobe_company_profile_with_contacts():
+    return {
+        "address": {"country": "DE"},
+        "contacts": [
+            {
+                "firstName": "Other",
+                "lastName": "Person",
+                "email": "other.person@example.com",
+                "phoneNumber": "+4915112345678",
+            },
+            {
+                "firstName": "John",
+                "lastName": "Smith",
+                "email": "JOHN.SMITH@EXAMPLE.COM",
+                "phoneNumber": "+4915187654321",
+            },
+        ],
+    }
+
+
+@pytest.mark.parametrize(
+    ("first_name", "last_name"),
+    [("John", "Smith"), ("JOHN", "smith")],
+)
+def test_resolve_contact_parameter_email_differs_only_in_case_takes_adobe_contact(
+    agreement_factory,
+    order_parameters_factory,
+    mocked_agreement_syncer,
+    adobe_company_profile_with_contacts,
+    first_name,
+    last_name,
+):
+    agreement = agreement_factory(
+        ordering_parameters=order_parameters_factory(
+            contact={
+                "firstName": first_name,
+                "lastName": last_name,
+                "email": "John.Smith@Example.com",
+                "phone": {"prefix": "+49", "number": "15100000000"},
+            }
+        )
+    )
+
+    result = mocked_agreement_syncer._resolve_contact_parameter(  # act
+        agreement, adobe_company_profile_with_contacts
+    )
+
+    assert result == {
+        "firstName": "John",
+        "lastName": "Smith",
+        "email": "JOHN.SMITH@EXAMPLE.COM",
+        "phone": {"prefix": "+49", "number": "15100000000"},
+    }
+
+
+def test_resolve_contact_parameter_name_differs_only_in_case_takes_adobe_names(
+    agreement_factory,
+    order_parameters_factory,
+    mocked_agreement_syncer,
+    adobe_company_profile_with_contacts,
+):
+    agreement = agreement_factory(
+        ordering_parameters=order_parameters_factory(
+            contact={
+                "firstName": "john",
+                "lastName": "SMITH",
+                "email": "JOHN.SMITH@EXAMPLE.COM",
+                "phone": {"prefix": "+49", "number": "15100000000"},
+            }
+        )
+    )
+
+    result = mocked_agreement_syncer._resolve_contact_parameter(  # act
+        agreement, adobe_company_profile_with_contacts
+    )
+
+    assert result == {
+        "firstName": "John",
+        "lastName": "Smith",
+        "email": "JOHN.SMITH@EXAMPLE.COM",
+        "phone": {"prefix": "+49", "number": "15100000000"},
+    }
+
+
+def test_resolve_contact_parameter_contact_equal_to_adobe_returns_none(
+    agreement_factory,
+    order_parameters_factory,
+    mocked_agreement_syncer,
+    adobe_company_profile_with_contacts,
+):
+    agreement = agreement_factory(
+        ordering_parameters=order_parameters_factory(
+            contact={
+                "firstName": "John",
+                "lastName": "Smith",
+                "email": "JOHN.SMITH@EXAMPLE.COM",
+                "phone": {"prefix": "+49", "number": "15100000000"},
+            }
+        )
+    )
+
+    result = mocked_agreement_syncer._resolve_contact_parameter(  # act
+        agreement, adobe_company_profile_with_contacts
+    )
+
+    assert result is None
+
+
+def test_resolve_contact_parameter_skips_adobe_contact_without_email(
+    agreement_factory, order_parameters_factory, mocked_agreement_syncer
+):
+    agreement = agreement_factory(
+        ordering_parameters=order_parameters_factory(
+            contact={
+                "firstName": "John",
+                "lastName": "Smith",
+                "email": "john.smith@example.com",
+                "phone": {"prefix": "+49", "number": "15100000000"},
+            }
+        )
+    )
+    company_profile = {
+        "address": {"country": "DE"},
+        "contacts": [
+            {"firstName": "No", "lastName": "Email", "email": None},
+            {"firstName": "John", "lastName": "Smith", "email": "JOHN.SMITH@EXAMPLE.COM"},
+        ],
+    }
+
+    result = mocked_agreement_syncer._resolve_contact_parameter(agreement, company_profile)  # act
+
+    assert result == {
+        "firstName": "John",
+        "lastName": "Smith",
+        "email": "JOHN.SMITH@EXAMPLE.COM",
+        "phone": {"prefix": "+49", "number": "15100000000"},
+    }
+
+
+def test_resolve_contact_parameter_email_with_surrounding_spaces_takes_adobe_contact(
+    agreement_factory,
+    order_parameters_factory,
+    mocked_agreement_syncer,
+    adobe_company_profile_with_contacts,
+):
+    agreement = agreement_factory(
+        ordering_parameters=order_parameters_factory(
+            contact={
+                "firstName": "John",
+                "lastName": "Smith",
+                "email": " john.smith@example.com ",
+                "phone": {"prefix": "+49", "number": "15100000000"},
+            }
+        )
+    )
+
+    result = mocked_agreement_syncer._resolve_contact_parameter(  # act
+        agreement, adobe_company_profile_with_contacts
+    )
+
+    assert result == {
+        "firstName": "John",
+        "lastName": "Smith",
+        "email": "JOHN.SMITH@EXAMPLE.COM",
+        "phone": {"prefix": "+49", "number": "15100000000"},
+    }
+
+
+def test_resolve_contact_parameter_adobe_contact_without_names_takes_empty_names(
+    agreement_factory, order_parameters_factory, mocked_agreement_syncer
+):
+    agreement = agreement_factory(
+        ordering_parameters=order_parameters_factory(
+            contact={
+                "firstName": "John",
+                "lastName": "Smith",
+                "email": "john.smith@example.com",
+                "phone": {"prefix": "+49", "number": "15100000000"},
+            }
+        )
+    )
+    company_profile = {
+        "address": {"country": "DE"},
+        "contacts": [
+            {"firstName": None, "lastName": None, "email": "JOHN.SMITH@EXAMPLE.COM"},
+        ],
+    }
+
+    result = mocked_agreement_syncer._resolve_contact_parameter(agreement, company_profile)  # act
+
+    assert result == {
+        "firstName": "",
+        "lastName": "",
+        "email": "JOHN.SMITH@EXAMPLE.COM",
+        "phone": {"prefix": "+49", "number": "15100000000"},
+    }
+
+
+def test_resolve_contact_parameter_email_differing_beyond_case_falls_back_to_first_contact(
+    agreement_factory, order_parameters_factory, mocked_agreement_syncer
+):
+    agreement = agreement_factory(
+        ordering_parameters=order_parameters_factory(
+            contact={
+                "firstName": "Hans",
+                "lastName": "Strauss",
+                "email": "hans@straße.de",
+                "phone": {"prefix": "+49", "number": "15100000000"},
+            }
+        )
+    )
+    company_profile = {
+        "address": {"country": "DE"},
+        "contacts": [
+            {"firstName": "Other", "lastName": "Person", "email": "other.person@example.com"},
+            {"firstName": "Hans", "lastName": "Strauss", "email": "HANS@STRASSE.DE"},
+        ],
+    }
+
+    result = mocked_agreement_syncer._resolve_contact_parameter(agreement, company_profile)  # act
+
+    assert result == {
+        "firstName": "Other",
+        "lastName": "Person",
+        "email": "other.person@example.com",
+        "phone": None,
+    }
+
+
 def test_resolve_contact_parameter_no_contacts_returns_none(
     agreement_factory, mocked_agreement_syncer
 ):
