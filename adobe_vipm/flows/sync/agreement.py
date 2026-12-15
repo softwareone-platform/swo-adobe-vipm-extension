@@ -545,10 +545,13 @@ class AgreementSyncer:  # noqa: WPS214
         current_contact = (
             flows_utils.get_ordering_parameter(agreement, Param.CONTACT.value).get("value") or {}
         )
-        current_email = current_contact.get("email")
+        current_email = _normalize_email(current_contact.get("email"))
 
         matched = (
-            find_first(lambda contact: contact.get("email") == current_email, contacts)
+            find_first(
+                lambda contact: _normalize_email(contact.get("email")) == current_email,
+                contacts,
+            )
             if current_email
             else None
         )
@@ -556,15 +559,17 @@ class AgreementSyncer:  # noqa: WPS214
         if not matched:
             return flows_utils.get_contact(contacts[0], country)
 
-        new_first = sanitize_first_last_name(matched.get("firstName", ""))
-        new_last = sanitize_first_last_name(matched.get("lastName", ""))
-        if (
-            current_contact.get("firstName") == new_first
-            and current_contact.get("lastName") == new_last
+        adobe_contact_fields = {
+            "email": matched["email"],
+            "firstName": sanitize_first_last_name(matched.get("firstName") or ""),
+            "lastName": sanitize_first_last_name(matched.get("lastName") or ""),
+        }
+        if all(
+            current_contact.get(field) == value for field, value in adobe_contact_fields.items()
         ):
             return None
 
-        return {**current_contact, "firstName": new_first, "lastName": new_last}
+        return {**current_contact, **adobe_contact_fields}
 
     def _execute_agreement_update(self, agreement: dict, parameters: dict) -> None:
         if self._dry_run:
@@ -1169,6 +1174,10 @@ class AgreementSyncer:  # noqa: WPS214
                 auto_renewal=False,
             )
             send_exception(title="Price currency mismatch detected!", text=f"{adobe_subscription}")
+
+
+def _normalize_email(email: str | None) -> str:
+    return (email or "").strip().lower()
 
 
 def _is_deployment_matched(missing_deployment_id: str, subscription: dict) -> bool:
