@@ -1,5 +1,6 @@
 import logging
 
+from mpt_extension_sdk.mpt_http.base import MPTClient
 from mpt_extension_sdk.mpt_http.mpt import update_agreement, update_order
 
 from adobe_vipm.adobe.client import get_adobe_client
@@ -318,7 +319,7 @@ class CompleteResellerTransferOrder(Step):
         next_step(mpt_client, context)
 
 
-def fulfill_purchase_order(client, context):
+def fulfill_purchase_order(client: MPTClient, context: Context) -> None:
     """Purchase order pipeline."""
     pipeline = Pipeline(
         shared.CheckManualRenewalSubscriptions(),

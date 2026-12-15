@@ -558,6 +558,12 @@ ERR_RENEWAL_NOW_FLEX_DISCOUNT_REFUSED = ValidationError(
     "so nothing was renewed or invoiced: {refusals}.",
 )
 
+ERR_LAPSED_GLOBAL_CUSTOMER_REVIVAL = ValidationError(
+    "VIPM0062",
+    "The lapsed membership has been transferred, but it belongs to a global sales customer, "
+    "whose account revival cannot be completed automatically. Please contact support.",
+)
+
 ERR_RENEWAL_PLANNED_DATE_PASSED = ValidationError(
     "VIPM0057",
     "This renewal plan was built for the {planned_date} renewal date, but the customer's "
