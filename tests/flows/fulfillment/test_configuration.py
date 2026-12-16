@@ -1,7 +1,11 @@
 from adobe_vipm.adobe.errors import AdobeError
-from adobe_vipm.flows.constants import ERR_ADOBE_SUBSCRIPTION_UPDATE_ERROR
+from adobe_vipm.flows.constants import (
+    ERR_ADOBE_SUBSCRIPTION_UPDATE_ERROR,
+    ERR_AUTO_RENEWAL_NOT_SUPPORTED,
+)
 from adobe_vipm.flows.context import Context
 from adobe_vipm.flows.fulfillment.configuration import (
+    RejectUnsupportedAutoRenewal,
     SubscriptionUpdateAutoRenewal,
     fulfill_configuration_order,
 )
@@ -314,20 +318,80 @@ def test_fulfill_configuration_order(mocker):
 
     fulfill_configuration_order(mocked_client, mocked_order)  # act
 
-    assert len(mocked_pipeline_ctor.mock_calls[0].args) == 9
     expected_steps = [
         SetupContext,
         StartOrderProcessing,
         SetupDueDate,
         SetOrUpdateCotermDate,
         ValidateRenewalWindow,
+        RejectUnsupportedAutoRenewal,
         SubscriptionUpdateAutoRenewal,
         CompleteOrder,
         SetSubscriptionTemplate,
         SyncAgreement,
     ]
-    actual_steps = list(mocked_pipeline_ctor.mock_calls[0].args)
-    for actual, expected in zip(actual_steps, expected_steps, strict=False):
-        assert isinstance(actual, expected)
+    actual_steps = [type(step) for step in mocked_pipeline_ctor.mock_calls[0].args]
+    assert actual_steps == expected_steps
     mocked_context_ctor.assert_called_once_with(order=mocked_order)
     mocked_pipeline_instance.run.assert_called_once_with(mocked_client, mocked_context)
+
+
+def test_reject_unsupported_auto_renewal_fails_order(
+    mocker, mock_mpt_client, mock_next_step, mock_adobe_client, order_factory
+):
+    mocked_get_unsupported_items = mocker.patch(
+        "adobe_vipm.flows.fulfillment.configuration.get_auto_renewal_unsupported_items",
+        autospec=True,
+        return_value=["Photoshop Elements 2026", "Acrobat Pro 2024 for Teams"],
+    )
+    mocked_switch_to_failed = mocker.patch(
+        "adobe_vipm.flows.fulfillment.configuration.switch_order_to_failed", autospec=True
+    )
+    mocked_notify = mocker.patch(
+        "adobe_vipm.flows.fulfillment.configuration.notify_not_updated_subscriptions",
+        autospec=True,
+    )
+    order = order_factory(order_type="Configuration")
+    context = Context(
+        order=order,
+        market_segment="COM",
+        authorization_id="AUT-1234-5678",
+        adobe_customer_id="a-client-id",
+    )
+    step = RejectUnsupportedAutoRenewal()
+
+    step(mock_mpt_client, context, mock_next_step)  # act
+
+    mocked_get_unsupported_items.assert_called_once_with(
+        order, "AUT-1234-5678", "a-client-id", "COM"
+    )
+    mocked_switch_to_failed.assert_called_once_with(
+        mock_mpt_client,
+        order,
+        ERR_AUTO_RENEWAL_NOT_SUPPORTED.to_dict(
+            items="Photoshop Elements 2026, Acrobat Pro 2024 for Teams"
+        ),
+    )
+    mocked_notify.assert_not_called()
+    mock_adobe_client.update_subscription.assert_not_called()
+    mock_next_step.assert_not_called()
+
+
+def test_reject_unsupported_auto_renewal_continues_for_supported_items(
+    mocker, mock_mpt_client, mock_next_step, order_factory
+):
+    mocker.patch(
+        "adobe_vipm.flows.fulfillment.configuration.get_auto_renewal_unsupported_items",
+        autospec=True,
+        return_value=[],
+    )
+    mocked_switch_to_failed = mocker.patch(
+        "adobe_vipm.flows.fulfillment.configuration.switch_order_to_failed", autospec=True
+    )
+    context = Context(order=order_factory(order_type="Configuration"))
+    step = RejectUnsupportedAutoRenewal()
+
+    step(mock_mpt_client, context, mock_next_step)  # act
+
+    mocked_switch_to_failed.assert_not_called()
+    mock_next_step.assert_called_once_with(mock_mpt_client, context)
