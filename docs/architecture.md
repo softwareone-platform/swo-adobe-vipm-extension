@@ -123,7 +123,18 @@ extension (`pyproject.toml` `[project.entry-points."swo.mpt.ext"]` ->
    flexible-discount-code-per-line validation used by
    switch/renewal fulfillment.
 3. **Validation** (`flows/validation/`) — `validate_order()` in `base.py` routes to
-   per-type validators (`purchase.py`, `change.py`, `transfer.py`, `termination.py`).
+   per-type validators (`purchase.py`, `change.py`, `transfer.py`, `termination.py`,
+   `configuration.py`). A native configuration order that turns auto-renewal on
+   (Adobe has it off) for an item whose `auto_renew_supported` box is unchecked in
+   the Airtable SKU mapping fails validation with `VIPM0061`, because Adobe
+   refuses that update with error 3120; renewal-wizard configuration orders skip
+   this check. The validation payload lists subscriptions without their lines and
+   external ids, so the check reads each subscription it needs from MPT. The platform calls configuration draft validation only when the
+   product's "Configuration order validation (draft)" setting is on and a
+   `ValidateConfigurationOrderDraft` webhook exists, so the configuration
+   fulfillment flow runs the same check (`RejectUnsupportedAutoRenewal`, from
+   `flows/utils/auto_renewal.py`) and fails the order with `VIPM0061` before any
+   Adobe update.
 4. **Sync** (`flows/sync/`) — Adobe-to-MPT synchronisation for `agreement.py`,
    `subscription.py`, and `asset.py`, with `price_manager.py` for pricing. A
    scheduled (`1009`) Adobe subscription carries pre-activation data, so until it

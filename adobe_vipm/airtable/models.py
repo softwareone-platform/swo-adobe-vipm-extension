@@ -878,7 +878,7 @@ def get_agreement_deployment_view_link(product_id: str) -> str | None:
 
 
 @cache
-def get_sku_adobe_mapping_model(base_info: AirTableBaseInfo):
+def get_sku_adobe_mapping_model(base_info: AirTableBaseInfo) -> type[Model]:
     """
     Returns the AdobeProductMapping model class connected to the right base.
 
@@ -895,6 +895,7 @@ def get_sku_adobe_mapping_model(base_info: AirTableBaseInfo):
         segment = fields.SelectField("segment")
         name = fields.TextField("name")
         type_3yc = fields.SelectField("type_3yc")
+        auto_renew_supported = fields.CheckboxField("auto_renew_supported")
 
         class Meta:
             table_name = "SKU Mapping"
