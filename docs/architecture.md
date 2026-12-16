@@ -121,7 +121,14 @@ extension (`pyproject.toml` `[project.entry-points."swo.mpt.ext"]` ->
    code on the `NEW` order, and `RecordDiscountRedemptions` records the codes the
    completed order redeemed, read from its `flexibleDiscounts` parameter), and the
    flexible-discount-code-per-line validation used by
-   switch/renewal fulfillment.
+   switch/renewal fulfillment. A transfer of a lapsed membership (every item
+   past its renewal date) that the mass migration has not processed is revived:
+   validation accepts the lines the client chose, or adds the expired items
+   when the order has none, instead of failing with `VIPM0018`, and `transfer.py`
+   submits the Adobe transfer, keeps its id in `adobeOrderIds`, and once Adobe
+   completes it places a new order for the order lines, with the same purchase
+   steps as the reseller-change account revival. A global sales customer's
+   revival fails with `VIPM0062`, since it does not handle deployments.
 3. **Validation** (`flows/validation/`) — `validate_order()` in `base.py` routes to
    per-type validators (`purchase.py`, `change.py`, `transfer.py`, `termination.py`,
    `configuration.py`). A native configuration order that turns auto-renewal on
@@ -171,7 +178,8 @@ synchronization to continue.
 `flexibleDiscounts` is agreement-scoped, so the platform pre-fills a new order
 with the value the agreement still holds. Every flow that records codes on it
 clears the agreement value once the order completes (`NullifyFlexDiscountParam`):
-purchase, change, switch, reseller transfer and both renewal flows. Purchase,
+purchase, change, switch, reseller transfer, lapsed-membership transfer and
+both renewal flows. Purchase,
 change, switch and renew now also discard a value the order did not write
 (`DiscardCarriedOverFlexDiscounts`, while the order has no Adobe order id yet),
 so a value left on an agreement is never read as this order's redemptions.
