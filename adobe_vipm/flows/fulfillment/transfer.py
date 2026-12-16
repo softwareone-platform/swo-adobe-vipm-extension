@@ -12,6 +12,7 @@ import datetime as dt
 import logging
 from operator import itemgetter
 
+from mpt_extension_sdk.mpt_http.base import MPTClient
 from mpt_extension_sdk.mpt_http.mpt import (
     get_product_items_by_skus,
     update_order,
@@ -46,6 +47,7 @@ from adobe_vipm.flows.constants import (
     ERR_ADOBE_MEMBERSHIP_ID,
     ERR_ADOBE_MEMBERSHIP_NOT_FOUND,
     ERR_ADOBE_TRANSFER_PREVIEW,
+    ERR_LAPSED_GLOBAL_CUSTOMER_REVIVAL,
     ERR_MEMBERSHIP_HAS_BEEN_TRANSFERED,
     ERR_MEMBERSHIP_ITEMS_DONT_MATCH,
     ERR_UNEXPECTED_ADOBE_ERROR_STATUS,
@@ -65,11 +67,13 @@ from adobe_vipm.flows.fulfillment.shared import (
     CreateOrUpdateAssets,
     CreateOrUpdateSubscriptions,
     GetPreviewOrder,
+    NullifyFlexDiscountParam,
     PreviewRenewalOrders,
     SetOrUpdateCotermDate,
     SetupDueDate,
     SubmitNewOrder,
     SubmitRenewalOrders,
+    SyncAgreement,
     UpdateAgreementParamsVisibility,
     add_asset,
     add_subscription,
@@ -84,7 +88,7 @@ from adobe_vipm.flows.fulfillment.shared import (
     switch_order_to_query,
 )
 from adobe_vipm.flows.helpers import SetupContext, UpdatePrices
-from adobe_vipm.flows.pipeline import Pipeline, Step
+from adobe_vipm.flows.pipeline import NextStep, Pipeline, Step
 from adobe_vipm.flows.sync.agreement import sync_agreements_by_agreement_ids
 from adobe_vipm.flows.utils import (
     are_all_transferring_items_expired,
@@ -100,9 +104,14 @@ from adobe_vipm.flows.utils import (
     has_order_line_updated,
     is_transferring_item_expired,
     set_adobe_customer_id,
+    set_adobe_order_id,
     set_deployments,
     set_global_customer,
     set_ordering_parameter_error,
+)
+from adobe_vipm.flows.utils.parameter import (
+    get_adobe_order_ids_created_parameter,
+    set_adobe_order_ids_created_parameter,
 )
 from adobe_vipm.flows.utils.validation import validate_government_lga_data
 from adobe_vipm.notifications import Button, FactsSection, send_warning
@@ -142,17 +151,33 @@ def _handle_transfer_preview_error(client, order, error):
     )
 
 
-def _check_transfer(mpt_client, order, membership_id):
+def is_lapsed_membership(adobe_items: list[dict]) -> bool:
+    """
+    Checks if a membership to be transferred has lapsed.
+
+    Args:
+        adobe_items: Items of the Adobe transfer preview.
+
+    Returns:
+        True if the membership has items and all of them are expired, False otherwise.
+    """
+    return bool(adobe_items) and are_all_transferring_items_expired(adobe_items)
+
+
+def _check_transfer(mpt_client: MPTClient, order: dict, membership_id: str) -> dict | None:
     """
     Checks the validity of a transfer order based on the provided parameters.
 
+    The order lines must match the membership items, unless the membership has lapsed:
+    then the order lines are the items the client chose for the account revival.
+
     Args:
         mpt_client (MPTClient): An instance of the Marketplace platform client.
-        order (dict): The MPT order being processed.
-        membership_id (str): The Adobe membership ID associated with the transfer.
+        order: The MPT order being processed.
+        membership_id: The Adobe membership ID associated with the transfer.
 
     Returns:
-        bool: True if the transfer is valid, False otherwise.
+        The Adobe transfer preview if the transfer is valid, None otherwise.
     """
     adobe_client = get_adobe_client()
     authorization_id = order["authorization"]["id"]
@@ -162,7 +187,7 @@ def _check_transfer(mpt_client, order, membership_id):
     except AdobeError as error:
         _handle_transfer_preview_error(mpt_client, order, error)
         logger.warning("Transfer order %s has been failed: %s.", order["id"], error)
-        return False
+        return None
 
     try:
         validate_government_lga_data(order, transfer_preview)
@@ -170,10 +195,10 @@ def _check_transfer(mpt_client, order, membership_id):
         switch_order_to_failed(
             mpt_client, order, ERR_ADOBE_GOVERNMENT_VALIDATE_IS_NOT_LGA.to_dict()
         )
-        return False
+        return None
     except GovernmentNotValidOrderError:
         switch_order_to_failed(mpt_client, order, ERR_ADOBE_GOVERNMENT_VALIDATE_IS_LGA.to_dict())
-        return False
+        return None
 
     adobe_lines = sorted(
         [
@@ -187,37 +212,42 @@ def _check_transfer(mpt_client, order, membership_id):
         [(line["item"]["externalIds"]["vendor"], line["quantity"]) for line in order["lines"]],
         key=itemgetter(0),
     )
-    if adobe_lines != order_lines:
+    if adobe_lines != order_lines and not is_lapsed_membership(transfer_preview["items"]):
         error = ERR_MEMBERSHIP_ITEMS_DONT_MATCH.to_dict(
             lines=",".join([line[0] for line in adobe_lines]),
         )
         switch_order_to_failed(mpt_client, order, error)
         logger.warning("Transfer %s has been failed: %s.", order["id"], error["message"])
-        return False
-    return True
+        return None
+    return transfer_preview
 
 
-def _submit_transfer_order(mpt_client, order, membership_id):
+def _submit_transfer_order(
+    mpt_client: MPTClient, context: Context, *, is_revival: bool
+) -> dict | None:
     """
     Submits a transfer order to the Adobe API based on the provided parameters.
 
     In case the Adobe API returns errors, the order will be switched to failed.
+    For an account revival the transfer id is also saved in the Adobe order ids parameter,
+    which keeps it once the new Adobe order replaces it as the order vendor external id.
 
     Args:
         mpt_client (MPTClient): An instance of the Marketplace platform client.
-        order (dict): The MPT order to be submitted.
-        membership_id (str): The Adobe membership ID associated with the transfer.
+        context: The order processing context with the MPT order to be submitted.
+        is_revival: True if the transferred membership has lapsed and must be revived.
 
     Returns:
-        dict or None: The Adobe transfer order if successful, None otherwise.
+        The updated MPT order if successful, None otherwise.
     """
+    order = context.order
     adobe_client = get_adobe_client()
     authorization_id = order["authorization"]["id"]
     seller_id = order["agreement"]["seller"]["id"]
     adobe_transfer_order = None
     try:
         adobe_transfer_order = adobe_client.create_transfer(
-            authorization_id, seller_id, order["id"], membership_id
+            authorization_id, seller_id, order["id"], context.membership_id
         )
     except AdobeError as error:
         error = ERR_VIPM_UNHANDLED_EXCEPTION.to_dict(error=str(error))
@@ -226,7 +256,18 @@ def _submit_transfer_order(mpt_client, order, membership_id):
         return None
 
     adobe_transfer_order_id = adobe_transfer_order["transferId"]
-    return save_adobe_order_id(mpt_client, order, adobe_transfer_order_id)
+    if not is_revival:
+        return save_adobe_order_id(mpt_client, order, adobe_transfer_order_id)
+
+    context.order = set_adobe_order_ids_created_parameter(context, [adobe_transfer_order_id])
+    context.order = set_adobe_order_id(context.order, adobe_transfer_order_id)
+    update_order(
+        mpt_client,
+        context.order["id"],
+        externalIds=context.order["externalIds"],
+        parameters=context.order["parameters"],
+    )
+    return context.order
 
 
 def _check_adobe_transfer_order_fulfilled(mpt_client, order, membership_id, adobe_transfer_id):
@@ -1267,22 +1308,116 @@ class CheckTransferTemplate(Step):
 class ValidateTransfer(Step):
     """Validates the transfer order by checking membership and items."""
 
-    def __call__(self, client, context, next_step):
+    def __call__(self, client: MPTClient, context: Context, next_step: NextStep) -> None:
         """Validates the transfer order by checking membership and items."""
         context.adobe_new_order_id = get_adobe_order_id(context.order)
+        if get_adobe_order_ids_created_parameter(context.order):
+            fulfill_lapsed_membership_transfer(client, context)
+            return
+
         if context.adobe_new_order_id:
             next_step(client, context)
             return
 
-        if not _check_transfer(client, context.order, context.membership_id):
+        transfer_preview = _check_transfer(client, context.order, context.membership_id)
+        if not transfer_preview:
             return
 
-        context.order = _submit_transfer_order(client, context.order, context.membership_id)
-        if not context.order:
+        is_revival = is_lapsed_membership(transfer_preview["items"])
+        order = _submit_transfer_order(client, context, is_revival=is_revival)
+        if not order:
+            return
+
+        context.order = order
+        if is_revival:
+            fulfill_lapsed_membership_transfer(client, context)
             return
 
         context.adobe_new_order_id = context.order["externalIds"]["vendor"]
         next_step(client, context)
+
+
+class CheckLapsedMembershipTransfer(Step):
+    """Checks if Adobe has completed the transfer of a lapsed membership."""
+
+    def __call__(self, client: MPTClient, context: Context, next_step: NextStep) -> None:
+        """Checks if Adobe has completed the transfer of a lapsed membership."""
+        transfer_id = get_adobe_order_ids_created_parameter(context.order)[0]
+        context.adobe_transfer_order = _check_adobe_transfer_order_fulfilled(
+            client, context.order, context.membership_id, transfer_id
+        )
+        if not context.adobe_transfer_order:
+            return
+
+        if context.adobe_new_order_id in {None, transfer_id}:
+            context.adobe_new_order_id = ""
+
+        next_step(client, context)
+
+
+class SaveLapsedMembershipCustomer(Step):
+    """
+    Saves the transferred customer of a lapsed membership to the MPT order.
+
+    The revival places a plain new order, so it fails the order of a global sales customer,
+    whose deployments and main agreement it does not handle.
+    """
+
+    def __call__(self, client: MPTClient, context: Context, next_step: NextStep) -> None:
+        """Saves the transferred customer of a lapsed membership to the MPT order."""
+        adobe_client = get_adobe_client()
+        context.adobe_customer_id = context.adobe_transfer_order["customerId"]
+        context.adobe_customer = adobe_client.get_customer(
+            context.authorization_id, context.adobe_customer_id
+        )
+        if context.adobe_customer.get("globalSalesEnabled", False) or any(
+            item.get("deploymentId") for item in context.adobe_transfer_order["lineItems"]
+        ):
+            logger.error(
+                "%s: lapsed membership of global sales customer %s can't be revived",
+                context,
+                context.adobe_customer_id,
+            )
+            switch_order_to_failed(
+                client, context.order, ERR_LAPSED_GLOBAL_CUSTOMER_REVIVAL.to_dict()
+            )
+            return
+
+        context.order = save_adobe_order_id_and_customer_data(
+            client,
+            context.order,
+            context.adobe_new_order_id,
+            context.adobe_customer,
+        )
+        next_step(client, context)
+
+
+def fulfill_lapsed_membership_transfer(client: MPTClient, context: Context) -> None:
+    """
+    Revives a lapsed membership: once Adobe transfers it, places a new order for the lines.
+
+    Args:
+        client (MPTClient): Marketplace API client
+        context: The order processing context.
+    """
+    pipeline = Pipeline(
+        CheckLapsedMembershipTransfer(),
+        SaveLapsedMembershipCustomer(),
+        CheckManualRenewalSubscriptions(),
+        GetPreviewOrder(),
+        UpdatePrices(is_validation=False),
+        PreviewRenewalOrders(),
+        SubmitRenewalOrders(),
+        SubmitNewOrder(),
+        CreateOrUpdateAssets(),
+        CreateOrUpdateSubscriptions(),
+        SetOrUpdateCotermDate(),
+        UpdateAgreementParamsVisibility(),
+        CompleteOrder(TEMPLATE_NAME_TRANSFER),
+        NullifyFlexDiscountParam(),
+        SyncAgreement(),
+    )
+    pipeline.run(client, context)
 
 
 class CheckAdobeTransferOrder(Step):
