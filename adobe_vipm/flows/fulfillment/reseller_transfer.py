@@ -20,7 +20,11 @@ from adobe_vipm.flows.pipeline import Pipeline, Step
 from adobe_vipm.flows.sync.agreement import sync_agreements_by_agreement_ids
 from adobe_vipm.flows.utils import exclude_items_with_deployment_id
 from adobe_vipm.flows.utils.customer import get_adobe_customer_id, set_adobe_customer_id
-from adobe_vipm.flows.utils.order import set_adobe_order_id, split_downsizes_upsizes_new
+from adobe_vipm.flows.utils.order import (
+    get_administrative_item_ids,
+    set_adobe_order_id,
+    split_downsizes_upsizes_new,
+)
 from adobe_vipm.flows.utils.parameter import (
     get_adobe_order_ids_created_parameter,
     get_change_reseller_admin_email,
@@ -254,7 +258,12 @@ class ProcessResellerTransferOrder(Step):
                 context.order = shared.save_adobe_order_id(mpt_client, context.order, "")
                 context.adobe_new_order_id = ""
 
-            downsize_lines, upsize_lines, new_lines = split_downsizes_upsizes_new(context.order)
+            administrative_item_ids = get_administrative_item_ids(
+                mpt_client, context.product_id, context.order["lines"]
+            )
+            downsize_lines, upsize_lines, new_lines = split_downsizes_upsizes_new(
+                context.order, administrative_item_ids
+            )
             context.downsize_lines = downsize_lines
             context.upsize_lines = upsize_lines
             context.new_lines = new_lines

@@ -275,6 +275,7 @@ def test_check_adobe_reseller_transfer_step_rehydrates_from_order_ids_param(
 
 
 def test_check_adobe_reseller_transfer_step_no_line_items_fallback_to_purchase(
+    mock_get_product_onetime_items_by_ids,
     order_factory,
     adobe_reseller_change_preview_factory,
     reseller_change_order_parameters_factory,
@@ -297,6 +298,46 @@ def test_check_adobe_reseller_transfer_step_no_line_items_fallback_to_purchase(
 
     mock_next_step.assert_not_called()
     mock_fulfill_purchase_order.assert_called_once()
+
+
+def test_check_adobe_reseller_transfer_step_fallback_leaves_out_administrative_items(
+    order_factory,
+    items_factory,
+    lines_factory,
+    adobe_reseller_change_preview_factory,
+    reseller_change_order_parameters_factory,
+    mock_next_step,
+    mock_mpt_client,
+    mock_fulfill_purchase_order,
+    mock_get_product_onetime_items_by_ids,
+):
+    adobe_transfer_order = adobe_reseller_change_preview_factory()
+    adobe_transfer_order["status"] = AdobeOrderStatus.COMPLETE
+    adobe_transfer_order["lineItems"] = []
+    mock_get_product_onetime_items_by_ids.return_value = items_factory(
+        item_id=2, term_period="one-time", term_model="one-time", quantity_not_applicable=True
+    )
+    new_line = lines_factory(line_id=1, item_id=1, old_quantity=0, quantity=5)
+    administrative_line = lines_factory(
+        line_id=2, item_id=2, external_vendor_id="any-administrative-item", quantity=1
+    )
+    order = order_factory(
+        lines=new_line + administrative_line,
+        order_parameters=reseller_change_order_parameters_factory(),
+        external_ids={"vendor": "TRANSFER-123"},
+    )
+    context = Context(order=order, authorization_id="AUT-1234-4567", product_id="PRD-1111-1111")
+    context.adobe_transfer_order = adobe_transfer_order
+    step = ProcessResellerTransferOrder()
+
+    step(mock_mpt_client, context, mock_next_step)  # act
+
+    assert (context.downsize_lines, context.upsize_lines, context.new_lines) == ([], [], new_line)
+    mock_get_product_onetime_items_by_ids.assert_called_once_with(
+        mock_mpt_client,
+        "PRD-1111-1111",
+        ["ITM-1234-1234-1234-0001", "ITM-1234-1234-1234-0002"],
+    )
 
 
 def test_check_adobe_reseller_transfer_step_reset_order_id_when_ids_match(

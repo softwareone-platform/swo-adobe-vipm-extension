@@ -1918,6 +1918,7 @@ def test_transfer_with_no_profile_address(
 
 @freeze_time("2025-01-01")
 def test_transfer_not_ready(
+    mock_get_product_onetime_items_by_ids,
     mocker,
     mock_adobe_client,
     mock_mpt_client,
@@ -1970,6 +1971,7 @@ def test_transfer_not_ready(
 
 @freeze_time("2026-01-01")
 def test_transfer_reached_due_date(
+    mock_get_product_onetime_items_by_ids,
     mocker,
     mock_adobe_client,
     mock_mpt_client,
@@ -2023,6 +2025,7 @@ def test_transfer_reached_due_date(
 
 
 def test_transfer_unexpected_status(
+    mock_get_product_onetime_items_by_ids,
     mocker,
     mock_adobe_client,
     agreement,
@@ -2068,6 +2071,7 @@ def test_transfer_unexpected_status(
 
 
 def test_transfer_items_mismatch(
+    mock_get_product_onetime_items_by_ids,
     mocker,
     mock_adobe_client,
     agreement,
@@ -2130,6 +2134,7 @@ def test_transfer_items_mismatch(
     ],
 )
 def test_transfer_invalid_membership(
+    mock_get_product_onetime_items_by_ids,
     mocker,
     mock_adobe_client,
     mock_mpt_client,
@@ -2183,6 +2188,7 @@ def test_transfer_invalid_membership(
 
 
 def test_transfer_membership_not_found(
+    mock_get_product_onetime_items_by_ids,
     mocker,
     mock_adobe_client,
     mock_mpt_client,
@@ -2237,6 +2243,7 @@ def test_transfer_membership_not_found(
 
 
 def test_create_transfer_fail(
+    mock_get_product_onetime_items_by_ids,
     mocker,
     mock_adobe_client,
     agreement,
@@ -2972,6 +2979,7 @@ def test_fulfill_transfer_order_already_migrated_(
 
 
 def test_fulfill_transfer_order_migration_running(
+    mock_get_product_onetime_items_by_ids,
     mocker,
     mock_mpt_client,
     order_factory,
@@ -3028,6 +3036,7 @@ def test_fulfill_transfer_order_migration_running(
 
 
 def test_fulfill_transfer_order_migration_synchronized(
+    mock_get_product_onetime_items_by_ids,
     mocker,
     mock_mpt_client,
     order_factory,
@@ -6161,6 +6170,7 @@ def test_transfer_gc_account_no_deployments(
 
 @freeze_time("2024-01-01")
 def test_transfer_gc_account_create_deployments(
+    mock_get_product_onetime_items_by_ids,
     mocker,
     mock_adobe_client,
     mock_mpt_client,
@@ -6294,6 +6304,7 @@ def test_transfer_gc_account_create_deployments(
 
 @freeze_time("2024-01-01")
 def test_transfer_gc_account_create_deployments_bulk_migrated_agreement(
+    mock_get_product_onetime_items_by_ids,
     mocker,
     mock_adobe_client,
     mock_mpt_client,
@@ -6428,6 +6439,7 @@ def test_transfer_gc_account_create_deployments_bulk_migrated_agreement(
 
 
 def test_transfer_gc_account_pending_deployments(
+    mock_get_product_onetime_items_by_ids,
     mocker,
     mock_adobe_client,
     mock_mpt_client,
@@ -6493,6 +6505,7 @@ def test_transfer_gc_account_pending_deployments(
 
 
 def test_transfer_gc_account_main_agreement_error_status(
+    mock_get_product_onetime_items_by_ids,
     mocker,
     mock_adobe_client,
     mock_mpt_client,
@@ -6556,6 +6569,7 @@ def test_transfer_gc_account_main_agreement_error_status(
 
 @freeze_time("2024-01-01")
 def test_transfer_gc_account_some_deployments_not_created(
+    mock_get_product_onetime_items_by_ids,
     mocker,
     mock_adobe_client,
     mock_mpt_client,
@@ -7407,6 +7421,7 @@ def test_transfer_gc_account_items_with_deployment_main_agreement_bulk_migrated(
 
 @freeze_time("2025-01-01")
 def test_transfer_not_ready_not_commercial(
+    mock_get_product_onetime_items_by_ids,
     mocker,
     mock_adobe_client,
     mock_mpt_client,
@@ -9691,6 +9706,7 @@ def test_is_lapsed_membership(adobe_items_factory, renewal_dates, expected):
 
 @freeze_time("2026-12-15")
 def test_fulfill_transfer_order_lapsed_membership_submits_transfer_for_revival(
+    mock_get_product_onetime_items_by_ids,
     mocker,
     mock_adobe_client,
     mock_mpt_client,
@@ -9985,6 +10001,7 @@ def test_save_lapsed_membership_customer_global_customer(
 
 @freeze_time("2026-12-15")
 def test_fulfill_transfer_order_lapsed_membership_transferred_submits_new_order(
+    mock_get_product_onetime_items_by_ids,
     mock_adobe_client,
     mock_mpt_client,
     order_factory,
