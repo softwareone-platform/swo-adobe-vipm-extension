@@ -39,12 +39,12 @@ dev = [
   "pytest-django==4.14.*",
   "pytest-mock>=3.15,<3.18",
   "pytest-randomly==5.1.*",
-  "pytest-xdist==3.8.*",
+  "pytest-xdist>=3.8,<3.10",
   "responses==0.26.*",
   "ruff>=0.16,<0.18", # force ruff version to have same formatting everywhere, also update in pre-commit config
   "types-openpyxl==3.1.*",
   "types-requests==2.33.*",
-  "wemake-python-styleguide==1.8.*", # also update pre-commit config
+  "wemake-python-styleguide>=1.8,<1.10", # also update pre-commit config
 ]
 
 [tool.hatch.build.targets.sdist]
