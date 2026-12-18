@@ -29,7 +29,6 @@ from adobe_vipm.airtable import models
 from adobe_vipm.flows import utils as flows_utils
 from adobe_vipm.flows.benefits import send_3yc_expiration_notification
 from adobe_vipm.flows.constants import (
-    ITEM_EXTERNAL_ID_EARLY_RENEWAL_NO_CHANGE,
     MARKET_SEGMENT_EDUCATION,
     TEMPLATE_ASSET_DEFAULT,
     TEMPLATE_SUBSCRIPTION_EXPIRED,
@@ -745,20 +744,23 @@ class AgreementSyncer:  # noqa: WPS214
             )
 
     def _get_processable_agreement_lines(self, agreement: dict) -> list[tuple[dict, str]]:
+        administrative_item_ids = flows_utils.get_administrative_item_ids(
+            self._mpt_client, self.product_id, agreement["lines"]
+        )
         agreement_lines = []
         for line in agreement["lines"]:
+            if line["item"]["id"] in administrative_item_ids:
+                logger.info(
+                    "Skipping agreement line %s: administrative one-time item",
+                    line.get("id"),
+                )
+                continue
+
             try:
                 vendor_id = line["item"]["externalIds"]["vendor"]
             except KeyError:
                 logger.warning(
                     "Skipping agreement line %s: missing vendor externalId",
-                    line.get("id"),
-                )
-                continue
-
-            if vendor_id == ITEM_EXTERNAL_ID_EARLY_RENEWAL_NO_CHANGE:
-                logger.info(
-                    "Skipping agreement line %s: early-renewal no-change placeholder item",
                     line.get("id"),
                 )
                 continue

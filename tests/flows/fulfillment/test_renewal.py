@@ -16,7 +16,6 @@ from adobe_vipm.flows.constants import (
     ERR_RENEWAL_FLEX_DISCOUNT_REFUSED,
     ERR_RENEWAL_PLANNED_DATE_PASSED,
     ERR_RENEWAL_SUBSCRIPTION_UPDATE_FAILED,
-    ITEM_EXTERNAL_ID_EARLY_RENEWAL_NO_CHANGE,
     TEMPLATE_CONFIGURATION_AUTORENEWAL_DISABLE,
     TEMPLATE_CONFIGURATION_AUTORENEWAL_ENABLE,
     TEMPLATE_NAME_CHANGE,
@@ -2342,11 +2341,11 @@ def test_validate_net_new_order_lines_step_fails_net_new_items_on_a_configuratio
     mocked_next_step.assert_not_called()
 
 
-def test_create_net_new_mpt_subscriptions_step_ignores_the_no_change_placeholder(
+def test_create_net_new_mpt_subscriptions_step_skips_lines_without_net_new_subscription(
     mocker, mock_mpt_client, renewal_context, lines_factory
 ):
     renewal_context.order["lines"] = lines_factory(
-        external_vendor_id=ITEM_EXTERNAL_ID_EARLY_RENEWAL_NO_CHANGE,
+        external_vendor_id="any-administrative-item",
         old_quantity=0,
         quantity=1,
     )

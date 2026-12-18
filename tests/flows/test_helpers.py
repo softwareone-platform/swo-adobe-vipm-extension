@@ -40,11 +40,17 @@ from adobe_vipm.flows.helpers import (
     ValidateResellerChange,
     ValidateSkuAvailability,
 )
+from adobe_vipm.flows.pipeline import Cursor
 
 
 @freeze_time("2024-01-01")
 def test_setup_context_step(
-    mocker, agreement, order_factory, lines_factory, fulfillment_parameters_factory
+    mock_get_product_onetime_items_by_ids,
+    mocker,
+    agreement,
+    order_factory,
+    lines_factory,
+    fulfillment_parameters_factory,
 ):
     mocked_get_agreement = mocker.patch(
         "adobe_vipm.flows.helpers.get_agreement", return_value=agreement
@@ -88,7 +94,43 @@ def test_setup_context_step(
     mocked_next_step.assert_called_once_with(mocked_client, context)
 
 
+def test_setup_context_step_leaves_out_administrative_items(
+    mocker,
+    mock_mpt_client,
+    mock_get_product_onetime_items_by_ids,
+    agreement,
+    items_factory,
+    order_factory,
+    lines_factory,
+):
+    mocker.patch("adobe_vipm.flows.helpers.get_agreement", autospec=True, return_value=agreement)
+    mocker.patch(
+        "adobe_vipm.flows.helpers.get_licensee", autospec=True, return_value=agreement["licensee"]
+    )
+    mocker.patch("adobe_vipm.flows.helpers.get_adobe_client", autospec=True)
+    mock_get_product_onetime_items_by_ids.return_value = items_factory(
+        item_id=2, term_period="one-time", term_model="one-time", quantity_not_applicable=True
+    )
+    new_line = lines_factory(line_id=1, item_id=1, old_quantity=0, quantity=5)
+    administrative_line = lines_factory(
+        line_id=2, item_id=2, external_vendor_id="any-administrative-item", quantity=1
+    )
+    order = order_factory(lines=new_line + administrative_line)
+    context = Context(order=order)
+    step = SetupContext()
+
+    step(mock_mpt_client, context, mocker.create_autospec(Cursor, instance=True))  # act
+
+    assert (context.downsize_lines, context.upsize_lines, context.new_lines) == ([], [], new_line)
+    mock_get_product_onetime_items_by_ids.assert_called_once_with(
+        mock_mpt_client,
+        agreement["product"]["id"],
+        ["ITM-1234-1234-1234-0001", "ITM-1234-1234-1234-0002"],
+    )
+
+
 def test_setup_context_step_with_adobe_customer_and_order_id(
+    mock_get_product_onetime_items_by_ids,
     mocker,
     mock_adobe_client,
     agreement,
@@ -137,6 +179,7 @@ def test_setup_context_step_with_adobe_customer_and_order_id(
 
 @freeze_time("2025-01-01")
 def test_setup_context_step_when_retry_count_was_not_zero(
+    mock_get_product_onetime_items_by_ids,
     mocker,
     mock_adobe_client,
     agreement,
@@ -174,6 +217,7 @@ def test_setup_context_step_when_retry_count_was_not_zero(
 
 # FIX: it has multiple act blocks
 def test_setup_context_step_when_adobe_get_customer_fails_with_internal_server_error(  # noqa: AAA02
+    mock_get_product_onetime_items_by_ids,
     mocker,
     requests_mocker,
     settings,
@@ -236,6 +280,7 @@ def test_setup_context_step_when_adobe_get_customer_fails_with_internal_server_e
 
 # FIX: it has multiple act blocks
 def test_setup_context_step_when_adobe_get_customer_fails_with_lost_customer(  # noqa: AAA02
+    mock_get_product_onetime_items_by_ids,
     mocker,
     mock_mpt_client,
     requests_mocker,

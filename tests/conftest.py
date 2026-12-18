@@ -900,6 +900,15 @@ def fulfillment_parameters_factory():
 
 
 @pytest.fixture
+def mock_get_product_onetime_items_by_ids(mocker):
+    return mocker.patch(
+        "adobe_vipm.flows.utils.order.get_product_onetime_items_by_ids",
+        autospec=True,
+        return_value=[],
+    )
+
+
+@pytest.fixture
 def items_factory():
     def _items(
         item_id=1,
@@ -907,18 +916,20 @@ def items_factory():
         external_vendor_id="65304578CA",
         term_period="1y",
         term_model="quantity",
+        quantity_not_applicable=None,
     ):
-        return [
-            {
-                "id": f"ITM-1234-1234-1234-{item_id:04d}",
-                "name": name,
-                "externalIds": {
-                    "vendor": external_vendor_id,
-                },
-                "terms": {"period": term_period, "model": term_model},
-                "status": "Published",
+        item = {
+            "id": f"ITM-1234-1234-1234-{item_id:04d}",
+            "name": name,
+            "externalIds": {
+                "vendor": external_vendor_id,
             },
-        ]
+            "terms": {"period": term_period, "model": term_model},
+            "status": "Published",
+        }
+        if quantity_not_applicable is not None:
+            item["quantityNotApplicable"] = quantity_not_applicable
+        return [item]
 
     return _items
 
