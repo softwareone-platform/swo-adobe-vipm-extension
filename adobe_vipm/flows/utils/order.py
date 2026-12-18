@@ -1,17 +1,23 @@
 import copy
 import functools
 from collections.abc import Collection
+from typing import Any
 
 from mpt_extension_sdk.mpt_http.base import MPTClient
 from mpt_extension_sdk.mpt_http.mpt import get_product_onetime_items_by_ids
 from mpt_extension_sdk.mpt_http.utils import find_first
 
+from adobe_vipm.adobe.dataclasses import ReturnableOrderInfo
 from adobe_vipm.flows.constants import ItemTermsModel, OrderType
 from adobe_vipm.flows.utils.customer import is_new_customer
 from adobe_vipm.utils import get_partial_sku
 
+type MPTOrder = dict[str, Any]
+type OrderLine = dict[str, Any]
+type OrderLines = list[OrderLine]
 
-def get_adobe_order_id(order: dict) -> str | None:
+
+def get_adobe_order_id(order: MPTOrder) -> str | None:
     """
     Retrieve the Adobe order identifier from the order vendor external id.
 
@@ -21,10 +27,11 @@ def get_adobe_order_id(order: dict) -> str | None:
     Returns:
         The Adobe order identifier or None if it is not set.
     """
-    return order.get("externalIds", {}).get("vendor")
+    adobe_order_id: str | None = order.get("externalIds", {}).get("vendor")
+    return adobe_order_id
 
 
-def set_adobe_order_id(order: dict, adobe_order_id: str) -> dict:
+def set_adobe_order_id(order: MPTOrder, adobe_order_id: str) -> MPTOrder:
     """
     Set Adobe order identifier as the order vendor external id attribute.
 
@@ -40,7 +47,7 @@ def set_adobe_order_id(order: dict, adobe_order_id: str) -> dict:
     return updated_order
 
 
-def is_purchase_order(order: dict) -> bool:
+def is_purchase_order(order: MPTOrder) -> bool:
     """
     Check if the order is a real purchase order or a subscriptions transfer order.
 
@@ -53,7 +60,7 @@ def is_purchase_order(order: dict) -> bool:
     return order["type"] == OrderType.PURCHASE and is_new_customer(order)
 
 
-def is_transfer_order(order: dict) -> bool:
+def is_transfer_order(order: MPTOrder) -> bool:
     """
     Check if the order is a subscriptions transfer order.
 
@@ -66,7 +73,7 @@ def is_transfer_order(order: dict) -> bool:
     return order["type"] == OrderType.PURCHASE and not is_new_customer(order)
 
 
-def is_change_order(order: dict) -> bool:
+def is_change_order(order: MPTOrder) -> bool:
     """
     Cheks if it is a change MPT order.
 
@@ -76,10 +83,10 @@ def is_change_order(order: dict) -> bool:
     Returns:
         True if MPT order has type Change.
     """
-    return order["type"] == OrderType.CHANGE
+    return bool(order["type"] == OrderType.CHANGE)
 
 
-def is_termination_order(order: dict) -> bool:
+def is_termination_order(order: MPTOrder) -> bool:
     """
     Cheks if it is a termination MPT order.
 
@@ -89,10 +96,10 @@ def is_termination_order(order: dict) -> bool:
     Returns:
         True if MPT order has type Terminate.
     """
-    return order["type"] == OrderType.TERMINATION
+    return bool(order["type"] == OrderType.TERMINATION)
 
 
-def is_configuration_order(order: dict) -> bool:
+def is_configuration_order(order: MPTOrder) -> bool:
     """
     Cheks if it is a configuration MPT order.
 
@@ -102,10 +109,10 @@ def is_configuration_order(order: dict) -> bool:
     Returns:
         True if MPT order has type Configuration.
     """
-    return order["type"] == OrderType.CONFIGURATION
+    return bool(order["type"] == OrderType.CONFIGURATION)
 
 
-def is_administrative_item(item: dict) -> bool:
+def is_administrative_item(catalog_item: dict[str, Any]) -> bool:
     """
     Checks if the MPT item is an administrative one-time item with no quantity.
 
@@ -113,17 +120,18 @@ def is_administrative_item(item: dict) -> bool:
     Transfer, have no counterpart in the Adobe SKU catalog.
 
     Args:
-        item: MPT catalog item, including its terms and quantityNotApplicable.
+        catalog_item: MPT catalog item, including its terms and quantityNotApplicable.
 
     Returns:
         True if the item is one-time and has no quantity, False otherwise.
     """
-    return item["terms"]["model"] == ItemTermsModel.ONE_TIME and item.get(
-        "quantityNotApplicable", False
-    )
+    is_one_time = catalog_item["terms"]["model"] == ItemTermsModel.ONE_TIME
+    return bool(is_one_time and catalog_item.get("quantityNotApplicable"))
 
 
-def get_administrative_item_ids(client: MPTClient, product_id: str, lines: list[dict]) -> set[str]:
+def get_administrative_item_ids(
+    client: MPTClient, product_id: str, lines: list[dict[str, Any]]
+) -> set[str]:
     """
     Returns the ids of the administrative one-time items referenced by the lines.
 
@@ -143,16 +151,20 @@ def get_administrative_item_ids(client: MPTClient, product_id: str, lines: list[
         return set()
 
     one_time_items = get_product_onetime_items_by_ids(client, product_id, item_ids)
-    return {item["id"] for item in one_time_items if is_administrative_item(item)}
+    return {
+        catalog_item["id"]
+        for catalog_item in one_time_items
+        if is_administrative_item(catalog_item)
+    }
 
 
-def _is_line_excluded(line: dict, excluded_item_ids: Collection[str]) -> bool:
+def _is_line_excluded(line: dict[str, Any], excluded_item_ids: Collection[str]) -> bool:
     return line["item"]["id"] in excluded_item_ids
 
 
 def split_downsizes_upsizes_new(
-    order: dict, excluded_item_ids: Collection[str] = ()
-) -> tuple[list[dict], list[dict], list[dict]]:
+    order: MPTOrder, excluded_item_ids: Collection[str] = ()
+) -> tuple[OrderLines, OrderLines, OrderLines]:
     """
     Splits MPT order lines to lines that are dowsizes, upsizes and net new.
 
@@ -181,7 +193,7 @@ def split_downsizes_upsizes_new(
     return downsize_lines, upsize_lines, new_lines
 
 
-def get_order_line_by_sku(order: dict, sku: str) -> dict | None:
+def get_order_line_by_sku(order: MPTOrder, sku: str) -> OrderLine | None:
     """
     Returns an order line object by sku or None if not found.
 
@@ -194,15 +206,16 @@ def get_order_line_by_sku(order: dict, sku: str) -> dict | None:
     """
     # important to have `in` here, since line items contain cut Adobe Item SKU
     # and sku is a full Adobe Item SKU including discount level
-    return find_first(
+    order_line: OrderLine | None = find_first(
         lambda line: line["item"]["externalIds"]["vendor"] in sku,
         order["lines"],
     )
+    return order_line
 
 
 def has_order_line_updated(
-    order_lines: list[dict],
-    adobe_items: list[dict],
+    order_lines: list[dict[str, Any]],
+    adobe_items: list[dict[str, Any]],
     quantity_field: str,
 ) -> bool:
     """
@@ -229,7 +242,7 @@ def has_order_line_updated(
     return order_line_map != adobe_items_map
 
 
-def set_order_error(order: dict, error: dict) -> dict:
+def set_order_error(order: MPTOrder, error: dict[str, Any]) -> MPTOrder:
     """
     Sets error in MPT order.
 
@@ -245,7 +258,7 @@ def set_order_error(order: dict, error: dict) -> dict:
     return updated_order
 
 
-def reset_order_error(order: dict) -> dict:
+def reset_order_error(order: MPTOrder) -> MPTOrder:
     """
     Resets error in MPT order.
 
@@ -260,7 +273,7 @@ def reset_order_error(order: dict) -> dict:
     return updated_order
 
 
-def set_template(order: dict, template: dict) -> dict:
+def set_template(order: MPTOrder, template: dict[str, Any]) -> MPTOrder:
     """
     Sets template in MPT order.
 
@@ -276,12 +289,12 @@ def set_template(order: dict, template: dict) -> dict:
     return updated_order
 
 
-def get_one_time_skus(client, order: dict) -> list[str]:
+def get_one_time_skus(client: MPTClient, order: MPTOrder) -> list[str]:
     """
     Get tge SKUs from the order lines that correspond to One-Time items.
 
     Args:
-        client (MPTClient): The client to consume the MPT API.
+        client: The client to consume the MPT API.
         order: The order from which the One-Time items SKUs must be extracted.
 
     Returns:
@@ -292,10 +305,16 @@ def get_one_time_skus(client, order: dict) -> list[str]:
         order["agreement"]["product"]["id"],
         [line["item"]["id"] for line in order["lines"]],
     )
-    return [item["externalIds"]["vendor"] for item in one_time_items]
+    return [catalog_item["externalIds"]["vendor"] for catalog_item in one_time_items]
 
 
-def map_returnable_to_return_orders(returnable_orders: list, return_orders: list) -> dict:
+def _has_reference_order(reference_order_id: str, return_order: dict[str, Any]) -> bool:
+    return bool(return_order["referenceOrderId"] == reference_order_id)
+
+
+def map_returnable_to_return_orders(
+    returnable_orders: list[ReturnableOrderInfo], return_orders: list[dict[str, Any]]
+) -> list[tuple[ReturnableOrderInfo, dict[str, Any] | None]]:
     """
     Maps Adobe returnable orders to Adobe return order.
 
@@ -304,16 +323,12 @@ def map_returnable_to_return_orders(returnable_orders: list, return_orders: list
         return_orders: Adobe return orders.
 
     Returns:
-        Mapping returnable order to return order
+        Pairs of each returnable order and its return order, or None when it has none.
     """
     mapped = []
-
-    def filter_by_reference_order(reference_order_id, item):
-        return item["referenceOrderId"] == reference_order_id
-
     for returnable_order in returnable_orders:
         return_order = find_first(
-            functools.partial(filter_by_reference_order, returnable_order.order["orderId"]),
+            functools.partial(_has_reference_order, returnable_order.order["orderId"]),
             return_orders,
         )
         mapped.append((returnable_order, return_order))
