@@ -1,10 +1,12 @@
 import copy
 import functools
+from collections.abc import Collection
 
+from mpt_extension_sdk.mpt_http.base import MPTClient
 from mpt_extension_sdk.mpt_http.mpt import get_product_onetime_items_by_ids
 from mpt_extension_sdk.mpt_http.utils import find_first
 
-from adobe_vipm.flows.constants import ITEM_EXTERNAL_ID_EARLY_RENEWAL_NO_CHANGE, OrderType
+from adobe_vipm.flows.constants import ItemTermsModel, OrderType
 from adobe_vipm.flows.utils.customer import is_new_customer
 from adobe_vipm.utils import get_partial_sku
 
@@ -103,28 +105,63 @@ def is_configuration_order(order: dict) -> bool:
     return order["type"] == OrderType.CONFIGURATION
 
 
-def is_no_change_placeholder_line(line: dict) -> bool:
+def is_administrative_item(item: dict) -> bool:
     """
-    Checks if the line is the early-renewal no-change placeholder item.
+    Checks if the MPT item is an administrative one-time item with no quantity.
+
+    Such items, for example the renewal marker without line changes or Reseller
+    Transfer, have no counterpart in the Adobe SKU catalog.
 
     Args:
-        line: MPT order line.
+        item: MPT catalog item, including its terms and quantityNotApplicable.
 
     Returns:
-        True if the line item is the no-change placeholder, False otherwise.
+        True if the item is one-time and has no quantity, False otherwise.
     """
-    return line["item"]["externalIds"].get("vendor") == ITEM_EXTERNAL_ID_EARLY_RENEWAL_NO_CHANGE
+    return item["terms"]["model"] == ItemTermsModel.ONE_TIME and item.get(
+        "quantityNotApplicable", False
+    )
 
 
-def split_downsizes_upsizes_new(order: dict) -> tuple[list[dict], list[dict], list[dict]]:
+def get_administrative_item_ids(client: MPTClient, product_id: str, lines: list[dict]) -> set[str]:
+    """
+    Returns the ids of the administrative one-time items referenced by the lines.
+
+    Order and agreement lines do not carry the item terms, so the items are read
+    from the catalog in one call. No call is made when there are no lines.
+
+    Args:
+        client: The client to consume the MPT API.
+        product_id: MPT product id the items belong to.
+        lines: MPT order or agreement lines.
+
+    Returns:
+        Ids of the line items that are administrative one-time items.
+    """
+    item_ids = sorted({line["item"]["id"] for line in lines})
+    if not item_ids:
+        return set()
+
+    one_time_items = get_product_onetime_items_by_ids(client, product_id, item_ids)
+    return {item["id"] for item in one_time_items if is_administrative_item(item)}
+
+
+def _is_line_excluded(line: dict, excluded_item_ids: Collection[str]) -> bool:
+    return line["item"]["id"] in excluded_item_ids
+
+
+def split_downsizes_upsizes_new(
+    order: dict, excluded_item_ids: Collection[str] = ()
+) -> tuple[list[dict], list[dict], list[dict]]:
     """
     Splits MPT order lines to lines that are dowsizes, upsizes and net new.
 
-    The early-renewal no-change placeholder line is left out: it is not an Adobe
-    product, so no step must resolve it against the SKU catalog.
+    Lines whose item is in excluded_item_ids are left out, so administrative items
+    that are not Adobe products are never resolved against the SKU catalog.
 
     Args:
         order: The order which lines must be split.
+        excluded_item_ids: Ids of the items whose lines are left out.
 
     Returns:
         A tuple where the first element is a list of items to downsize, the second
@@ -132,7 +169,7 @@ def split_downsizes_upsizes_new(order: dict) -> tuple[list[dict], list[dict], li
     """
     downsize_lines, upsize_lines, new_lines = [], [], []
 
-    lines = [line for line in order["lines"] if not is_no_change_placeholder_line(line)]
+    lines = [line for line in order["lines"] if not _is_line_excluded(line, excluded_item_ids)]
     for line in lines:
         if line["quantity"] < line["oldQuantity"]:
             downsize_lines.append(line)

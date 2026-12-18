@@ -3,7 +3,6 @@ from types import SimpleNamespace
 import pytest
 
 from adobe_vipm.adobe.dataclasses import ReturnableOrderInfo
-from adobe_vipm.flows.constants import ITEM_EXTERNAL_ID_EARLY_RENEWAL_NO_CHANGE
 from adobe_vipm.flows.context import Context
 from adobe_vipm.flows.fulfillment.shared import (
     CheckManualRenewalSubscriptions,
@@ -153,6 +152,11 @@ def test_validate_change_order(mocker):
 
 @pytest.fixture
 def change_validation(mocker, agreement, mock_get_sku_adobe_mapping_model):
+    mocked_get_onetime_items = mocker.patch(
+        "adobe_vipm.flows.utils.order.get_product_onetime_items_by_ids",
+        autospec=True,
+        return_value=[],
+    )
     mocker.patch("adobe_vipm.flows.helpers.get_agreement", return_value=agreement)
     mocker.patch("adobe_vipm.flows.helpers.get_licensee", return_value=agreement["licensee"])
     mocker.patch("adobe_vipm.flows.helpers.get_adobe_client")
@@ -195,19 +199,25 @@ def change_validation(mocker, agreement, mock_get_sku_adobe_mapping_model):
         return has_errors, validated_order, reached_lines
 
     return SimpleNamespace(
-        run=_run, get_adobe_product=mocked_get_adobe_product, get_prices=mocked_get_prices
+        run=_run,
+        get_adobe_product=mocked_get_adobe_product,
+        get_prices=mocked_get_prices,
+        get_onetime_items=mocked_get_onetime_items,
     )
 
 
-def test_validate_change_order_accepts_a_no_change_placeholder_only_draft(
-    change_validation, order_factory, lines_factory
+def test_validate_change_order_accepts_an_administrative_item_only_draft(
+    change_validation, order_factory, lines_factory, items_factory
 ):
     order = order_factory(
         lines=lines_factory(
-            external_vendor_id=ITEM_EXTERNAL_ID_EARLY_RENEWAL_NO_CHANGE,
+            external_vendor_id="any-administrative-item",
             old_quantity=0,
             quantity=1,
         )
+    )
+    change_validation.get_onetime_items.return_value = items_factory(
+        term_period="one-time", term_model="one-time", quantity_not_applicable=True
     )
 
     has_errors, validated_order, reached_lines = change_validation.run(order)  # act
@@ -218,15 +228,18 @@ def test_validate_change_order_accepts_a_no_change_placeholder_only_draft(
     assert reached_lines.keys() >= {"PreviewRenewalOrders", "UpdatePrices"}
 
 
-def test_validate_change_order_does_not_resolve_the_no_change_placeholder(
-    change_validation, order_factory, lines_factory
+def test_validate_change_order_does_not_resolve_an_administrative_item(
+    change_validation, order_factory, lines_factory, items_factory
 ):
     order = order_factory(
         lines=lines_factory(
-            external_vendor_id=ITEM_EXTERNAL_ID_EARLY_RENEWAL_NO_CHANGE,
+            external_vendor_id="any-administrative-item",
             old_quantity=0,
             quantity=1,
         )
+    )
+    change_validation.get_onetime_items.return_value = items_factory(
+        term_period="one-time", term_model="one-time", quantity_not_applicable=True
     )
 
     change_validation.run(order)  # act

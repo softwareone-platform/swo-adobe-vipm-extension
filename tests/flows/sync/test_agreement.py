@@ -15,7 +15,6 @@ from adobe_vipm.adobe.constants import (
 from adobe_vipm.adobe.errors import AdobeAPIError, AuthorizationNotFoundError
 from adobe_vipm.airtable.models import AirTableBaseInfo, get_gc_agreement_deployment_model
 from adobe_vipm.flows.constants import (
-    ITEM_EXTERNAL_ID_EARLY_RENEWAL_NO_CHANGE,
     TEMPLATE_ASSET_DEFAULT,
     TEMPLATE_SUBSCRIPTION_AUTORENEWAL_ENABLE,
     TEMPLATE_SUBSCRIPTION_TERMINATION,
@@ -125,6 +124,7 @@ def test_agreement_syncer_sync_dry_run(
 
 @freeze_time("2025-06-23")
 def test_sync_agreement_prices(
+    mock_get_product_onetime_items_by_ids,
     mocker,
     agreement_factory,
     subscriptions_factory,
@@ -557,6 +557,7 @@ def test_process_orphaned_deployment_subscriptions_status(
 
 
 def test_sync_agreement_prices_dry_run(
+    mock_get_product_onetime_items_by_ids,
     mocker,
     mock_adobe_client,
     mock_mpt_client,
@@ -599,6 +600,7 @@ def test_sync_agreement_prices_dry_run(
 
 
 def test_sync_agreement_lines_missing_prices_airtable_found_mpt(
+    mock_get_product_onetime_items_by_ids,
     mocker,
     mock_mpt_client,
     agreement_factory,
@@ -656,6 +658,7 @@ def test_sync_agreement_lines_missing_prices_airtable_found_mpt(
 
 
 def test_sync_agreement_lines_missing_prices_airtable_and_mpt(
+    mock_get_product_onetime_items_by_ids,
     mocker,
     mock_adobe_client,
     mock_mpt_client,
@@ -813,6 +816,7 @@ def test_sync_agreement_prices_skip_processing(
 
 @freeze_time("2024-11-09 12:30:00")
 def test_sync_agreement_prices_with_3yc(
+    mock_get_product_onetime_items_by_ids,
     mocker,
     agreement_factory,
     subscriptions_factory,
@@ -984,6 +988,7 @@ def test_sync_agreement_prices_with_3yc(
 
 @freeze_time("2024-11-09 12:30:00")
 def test_sync_agreement_prices_large_government_agency(
+    mock_get_product_onetime_items_by_ids,
     mocker,
     agreement_factory,
     subscriptions_factory,
@@ -1246,6 +1251,7 @@ def test_notify_if_3yc_commitment_expired_when_commitment_has_status(
 
 @freeze_time("2025-06-19")
 def test_sync_global_customer_parameter(
+    mock_get_product_onetime_items_by_ids,
     mocker,
     lines_factory,
     mock_mpt_client,
@@ -2152,6 +2158,7 @@ def test_resolve_contact_parameter_no_contacts_returns_none(
 
 @freeze_time("2025-06-19")
 def test_sync_global_customer_parameter_dry_run(
+    mock_get_product_onetime_items_by_ids,
     mocker,
     lines_factory,
     mock_mpt_client,
@@ -2573,6 +2580,7 @@ def test_sync_agreement_updates_linked_membership_params(
 
 @freeze_time("2025-06-23")
 def test_sync_agreement_empty_discounts_no_active_subscriptions(
+    mock_get_product_onetime_items_by_ids,
     mocker,
     agreement_factory,
     subscriptions_factory,
@@ -2761,6 +2769,7 @@ def test_is_sync_possible_silent_on_empty_discounts_without_active_subscriptions
 
 @freeze_time("2025-06-19")
 def test_sync_agreement_prices_with_missing_prices(
+    mock_get_product_onetime_items_by_ids,
     mocker,
     agreement_factory,
     subscriptions_factory,
@@ -3947,27 +3956,39 @@ def test_sync_agreement_scheduled_subscription_auto_renewal_dry_run(
     ) in caplog.messages
 
 
-def test_get_processable_agreement_lines_skip_early_renewal_no_change(
+def test_get_processable_agreement_lines_skips_administrative_items(
     mocker,
+    mock_mpt_client,
     agreement_factory,
+    items_factory,
     lines_factory,
     mocked_agreement_syncer,
 ):
     mock_get_adobe_sku = mocker.patch(
         "adobe_vipm.airtable.models.get_adobe_sku", return_value="65304578CA01A12"
     )
-    lines = lines_factory(line_id=1, item_id=1, external_vendor_id="65304578CA") + lines_factory(
-        line_id=2,
-        item_id=2,
-        external_vendor_id=ITEM_EXTERNAL_ID_EARLY_RENEWAL_NO_CHANGE,
+    mocked_get_items = mocker.patch(
+        "adobe_vipm.flows.utils.order.get_product_onetime_items_by_ids",
+        autospec=True,
+        return_value=items_factory(
+            item_id=2, term_period="one-time", term_model="one-time", quantity_not_applicable=True
+        ),
     )
-    agreement = agreement_factory(lines=lines)
+    adobe_line = lines_factory(line_id=1, item_id=1, external_vendor_id="65304578CA")
+    administrative_line = lines_factory(
+        line_id=2, item_id=2, external_vendor_id="any-administrative-item"
+    )
+    agreement = agreement_factory(lines=adobe_line + administrative_line)
 
     result = mocked_agreement_syncer._get_processable_agreement_lines(agreement)
 
-    assert len(result) == 1
-    assert result[0][0]["item"]["externalIds"]["vendor"] == "65304578CA"
+    assert result == [(adobe_line[0], "65304578CA01A12")]
     mock_get_adobe_sku.assert_called_once_with("65304578CA", "COM")
+    mocked_get_items.assert_called_once_with(
+        mock_mpt_client,
+        mocked_agreement_syncer.product_id,
+        ["ITM-1234-1234-1234-0001", "ITM-1234-1234-1234-0002"],
+    )
 
 
 @freeze_time("2025-07-23")
