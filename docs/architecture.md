@@ -147,6 +147,12 @@ extension (`pyproject.toml` `[project.entry-points."swo.mpt.ext"]` ->
    scheduled (`1009`) Adobe subscription carries pre-activation data, so until it
    activates the agreement sync updates only its `autoRenew` flag and its Renewal
    quantity and Last sync date parameters on the Marketplace subscription.
+   Administrative items, one-time with no quantity (`terms.model` `one-time` and
+   `quantityNotApplicable`), such as the renewal marker without line changes or
+   Reseller Transfer, are not Adobe products: the agreement sync skips their
+   lines, and `SetupContext` leaves them out of an order's downsize, upsize, and
+   new lines. Order and agreement lines do not carry these item properties, so
+   both read them from the catalog in one call.
 5. **Integration clients** — the Adobe client (`adobe/`), Airtable (`airtable/`),
    and notification helpers (`notifications.py`) wrap external systems.
 

@@ -7,6 +7,7 @@ from operator import itemgetter
 
 from dateutil import parser
 from django.conf import settings
+from mpt_extension_sdk.mpt_http.base import MPTClient
 from mpt_extension_sdk.mpt_http.mpt import get_agreement, get_licensee, update_order
 
 from adobe_vipm.adobe.client import get_adobe_client
@@ -41,15 +42,17 @@ from adobe_vipm.flows.constants import (
     TEMPLATE_NAME_QUERY_3YC,
     Param,
 )
+from adobe_vipm.flows.context import Context
 from adobe_vipm.flows.errors import GovernmentLGANotValidOrderError, GovernmentNotValidOrderError
 from adobe_vipm.flows.fulfillment.shared import (
     handle_error,
     switch_order_to_failed,
     switch_order_to_query,
 )
-from adobe_vipm.flows.pipeline import Step
+from adobe_vipm.flows.pipeline import NextStep, Step
 from adobe_vipm.flows.sync.agreement import sync_agreements_by_agreement_ids
 from adobe_vipm.flows.utils import (
+    get_administrative_item_ids,
     get_adobe_customer_id,
     get_adobe_order_id,
     get_due_date,
@@ -132,7 +135,7 @@ class SetupContext(Step):
     object from adobe and set it.
     """
 
-    def __call__(self, client, context, next_step):
+    def __call__(self, client: MPTClient, context: Context, next_step: NextStep) -> None:
         """Initialize the processing context."""
         adobe_client = get_adobe_client()
         context.order = reset_order_error(context.order)
@@ -141,10 +144,11 @@ class SetupContext(Step):
         context.order["agreement"]["licensee"] = get_licensee(
             client, context.order["agreement"]["licensee"]["id"]
         )
+        administrative_item_ids = get_administrative_item_ids(
+            client, context.order["agreement"]["product"]["id"], context.order["lines"]
+        )
         context.downsize_lines, context.upsize_lines, context.new_lines = (
-            split_downsizes_upsizes_new(
-                context.order,
-            )
+            split_downsizes_upsizes_new(context.order, administrative_item_ids)
         )
 
         retry_count = get_retry_count(context.order)
